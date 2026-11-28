@@ -58,18 +58,21 @@ def coding_agent(user_requirement: str, max_retries: int = 3):
             parsed_data = extract_json(raw_content)
             code = parsed_data.get("code", "")
             test_code = parsed_data.get("test_code", "")
+            requirements = parsed_data.get("requirements", []) # 🌟 新增解析依赖
             
+            print("\n📦 所需依赖:", requirements)
+            # ... 打印 code 和 test_code ...
             print("\n💻 生成主逻辑代码 [code]:\n" + "="*40)
             print(code)
             print("="*40)
-            
+
             print("\n🧪 生成单元测试代码 [test_code]:\n" + "-"*40)
             print(test_code)
             print("-"*40)
-            
-            # 3. 执行测试
+
+            # 3. 执行测试 (传入 requirements)
             print("\n⚙️ 正在沙箱中执行 pytest 测试...")
-            success, log = run_test(code, test_code)
+            success, log = run_test(code, test_code, requirements) # 🌟 传入依赖
             
             if success:
                 print("✅ 测试通过！Agent 任务完成。\n")

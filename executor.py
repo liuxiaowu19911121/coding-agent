@@ -1,45 +1,129 @@
 # executor.py
-import subprocess
-import tempfile
 import os
-import sys
+import tarfile
+import io
+import docker
+import tempfile
+import shutil
+from docker.errors import APIError
 
-def run_test(code_str: str, test_str: str) -> tuple[bool, str]:
-    """
-    在一个临时目录中执行代码和测试，返回 (是否成功, 报错信息/日志)
-    """
-    # 创建临时目录，退出 with 块时自动删除（V1.0 简易沙箱）
-    with tempfile.TemporaryDirectory() as tmpdir:
-        main_file = os.path.join(tmpdir, "main.py")
-        test_file = os.path.join(tmpdir, "test_main.py")
+client = docker.from_env()
+IMAGE_NAME = "agent-sandbox-base:v1"
+GLOBAL_CACHE_DIR = os.path.expanduser("~/.coding_agent_cache/global_wheels")
+os.makedirs(GLOBAL_CACHE_DIR, exist_ok=True)
+
+def run_test(code_str: str, test_str: str, requirements: list = None, timeout: int = 15) -> tuple[bool, str]:
+    if requirements is None:
+        requirements = []
         
-        # 写入文件
-        with open(main_file, "w", encoding="utf-8") as f:
-            f.write(code_str)
+    container = None
+    deps_dir = tempfile.mkdtemp()
+    
+    try:
+        # ================= 阶段一：准备依赖与冲突拦截 =================
+        if requirements:
+            for pkg in requirements:
+                if not isinstance(pkg, str) or "/" in pkg or "-r" in pkg:
+                    return False, f"拒绝执行：非法的依赖包名 {pkg}"
+
+            print(f"⬇️ 阶段一：检查并补齐依赖包 {requirements}...")
             
-        with open(test_file, "w", encoding="utf-8") as f:
-            # 强行注入 import，防止大模型忘记写
-            f.write("from main import *\n\n" + test_str)
+            # 将 requirements 拼成命令行参数
+            req_str = " ".join(requirements)
+            download_cmd = f"pip download {req_str} -d /deps -i https://mirrors.aliyun.com/pypi/simple/"
             
-        try:
-            # 使用 sys.executable -m pytest 确保使用当前环境的 pytest
-            # timeout=5 强制限制执行时间为 5 秒，防止大模型写出死循环搞死宿主机
-            result = subprocess.run(
-                [sys.executable, "-m", "pytest", test_file, "-v"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                cwd=tmpdir
+            try:
+                # 尝试下载
+                client.containers.run(
+                    image="python:3.10-slim",
+                    command=download_cmd,
+                    volumes={GLOBAL_CACHE_DIR: {'bind': '/deps', 'mode': 'rw'}},
+                    remove=True,
+                    network_mode="bridge"
+                )
+            except docker.errors.ContainerError as e:
+                # 🌟 关键架构升级：捕获 pip 解析冲突
+                error_output = e.stderr.decode('utf-8') if e.stderr else str(e)
+                # 提取出关键报错给大模型看（通常 pip 的报错在 ERROR: 之后）
+                print(f"⚠️ 依赖解析冲突！准备交回大模型重新规划...")
+                return False, f"依赖包版本冲突或下载失败：\n{error_output}"
+
+            # 复制全局池中的包到当前临时目录
+            for file in os.listdir(GLOBAL_CACHE_DIR):
+                src = os.path.join(GLOBAL_CACHE_DIR, file)
+                dst = os.path.join(deps_dir, file)
+                if os.path.isfile(src):
+                    shutil.copy2(src, dst)
+
+        # ================= 阶段二：离线沙箱安全执行 =================
+        print("🐳 阶段二：启动 Docker 沙箱...")
+        container = client.containers.create(
+            image=IMAGE_NAME,
+            command="tail -f /dev/null",
+            mem_limit="512m", # pandas 比较吃内存，临时调到 512m
+            network_disabled=True,
+            cap_drop=["ALL"],
+            user="nobody",
+            working_dir="/workspace",
+        )
+        container.start()
+
+        # 注入代码文件
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode='w') as tar:
+            for filename, content in [("main.py", code_str), ("test_main.py", "from main import *\n\n" + test_str)]:
+                data = content.encode('utf-8')
+                info = tarfile.TarInfo(filename)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            # 🌟 同时把 requirements.txt 写进沙箱
+            req_content = "\n".join(requirements)
+            req_info = tarfile.TarInfo("requirements.txt")
+            req_data = req_content.encode('utf-8')
+            req_info.size = len(req_data)
+            tar.addfile(req_info, io.BytesIO(req_data))
+            
+        stream.seek(0)
+        container.put_archive('/workspace', stream)
+
+        # 注入依赖并安装
+        if requirements and os.listdir(deps_dir):
+            print(f"📦 向沙箱注入离线依赖池，准备精准安装...")
+            dep_stream = io.BytesIO()
+            with tarfile.open(fileobj=dep_stream, mode='w') as tar:
+                for file in os.listdir(deps_dir):
+                    filepath = os.path.join(deps_dir, file)
+                    if os.path.isfile(filepath):
+                        tar.add(filepath, arcname=file)
+            dep_stream.seek(0)
+            
+            container.exec_run("mkdir -p /tmp/wheels && chmod 777 /tmp/wheels", user="root")
+            container.put_archive('/tmp/wheels', dep_stream)
+            
+            # 🌟 核心升级：强制读取 requirements.txt，并指定 --no-index 离线安装
+            install_res = container.exec_run(
+                cmd="pip install --no-index --find-links=/tmp/wheels -r requirements.txt",
+                workdir="/workspace",
+                user="root"
             )
-            
-            if result.returncode == 0:
-                return True, result.stdout
-            else:
-                # 返回标准输出和错误输出，供大模型分析
-                error_msg = f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-                return False, error_msg
-                
-        except subprocess.TimeoutExpired:
-            return False, "执行超时：代码可能存在死循环，请检查 while/for 逻辑。"
-        except Exception as e:
-            return False, f"执行器发生未知异常: {str(e)}"
+            if install_res.exit_code != 0:
+                err_log = install_res.output.decode('utf-8')
+                return False, f"沙箱内离线安装失败:\n{err_log}"
+
+        # ================= 执行测试 =================
+        print("⚙️ 在沙箱内执行测试...")
+        exec_result = container.exec_run(
+            cmd="python -m pytest test_main.py -v",
+            workdir="/workspace",
+            user="nobody"
+        )
+        
+        return exec_result.exit_code == 0, exec_result.output.decode('utf-8')
+
+    except Exception as e:
+        return False, f"沙箱执行异常: {str(e)}"
+    finally:
+        if container:
+            try: container.remove(force=True)
+            except: pass
+        shutil.rmtree(deps_dir, ignore_errors=True)
