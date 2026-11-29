@@ -1,7 +1,6 @@
 # tracer.py
 import time
 import json
-from datetime import datetime
 
 class Span:
     def __init__(self, name):
@@ -10,7 +9,6 @@ class Span:
         self.end_time = None
         self.duration_ms = 0
         self.attributes = {}
-        self.children = []
 
     def __enter__(self):
         self.start_time = time.time()
@@ -39,16 +37,12 @@ class Trace:
         self.total_completion_tokens += completion_tokens
 
     def print_report(self):
-        """打印一份漂亮的最终执行报告"""
         total_duration = int((time.time() - self.start_time) * 1000)
         
         print("\n" + "="*20 + " 📊 Agent 任务执行报告 " + "="*20)
         print(f"🆔 任务 ID: {self.task_id}")
         print(f"⏱️ 总耗时: {total_duration} ms")
-        
-        # 统计 API 成本 (这里假设 DeepSeek 的价格，具体按实际算)
         print(f"🪙 Token 消耗: 输入 {self.total_prompt_tokens} / 输出 {self.total_completion_tokens}")
-        print(f"💰 预估成本: ${(self.total_prompt_tokens * 0.0014 + self.total_completion_tokens * 0.0028) / 1000:.6f}")
         
         print("-" * 60)
         print("🔍 各阶段耗时明细 (Span):")
