@@ -5,6 +5,7 @@ import io
 import docker
 import tempfile
 import shutil
+import time
 from docker.errors import APIError
 
 client = docker.from_env()
@@ -22,6 +23,7 @@ def run_test(code_str: str, test_str: str, requirements: list = None, timeout: i
     try:
         # ================= 阶段一：准备依赖与冲突拦截 =================
         if requirements:
+            t0 = time.time()
             for pkg in requirements:
                 if not isinstance(pkg, str) or "/" in pkg or "-r" in pkg:
                     return False, f"拒绝执行：非法的依赖包名 {pkg}"
@@ -55,7 +57,10 @@ def run_test(code_str: str, test_str: str, requirements: list = None, timeout: i
                 if os.path.isfile(src):
                     shutil.copy2(src, dst)
 
+            print(f"⏱️ 依赖准备耗时: {int((time.time() - t0)*1000)} ms")
+
         # ================= 阶段二：离线沙箱安全执行 =================
+        t1 = time.time()
         print("🐳 阶段二：启动 Docker 沙箱...")
         container = client.containers.create(
             image=IMAGE_NAME,
@@ -109,14 +114,18 @@ def run_test(code_str: str, test_str: str, requirements: list = None, timeout: i
             if install_res.exit_code != 0:
                 err_log = install_res.output.decode('utf-8')
                 return False, f"沙箱内离线安装失败:\n{err_log}"
+        
+        print(f"⏱️ 沙箱准备与依赖安装耗时: {int((time.time() - t1)*1000)} ms")
 
         # ================= 执行测试 =================
+        t2 = time.time()
         print("⚙️ 在沙箱内执行测试...")
         exec_result = container.exec_run(
             cmd="python -m pytest test_main.py -v",
             workdir="/workspace",
             user="nobody"
         )
+        print(f"⏱️ 测试执行耗时: {int((time.time() - t2)*1000)} ms")
         
         return exec_result.exit_code == 0, exec_result.output.decode('utf-8')
 

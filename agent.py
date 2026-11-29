@@ -3,6 +3,8 @@ import os
 import re
 import sys
 import hashlib
+import uuid
+from tracer import Trace, Span
 from openai import OpenAI
 from dotenv import load_dotenv
 
@@ -101,6 +103,7 @@ def extract_error_trace(error_log: str, max_chars: int = 3000) -> str:
     return result
 
 def coding_agent(user_requirement: str, max_retries: int = 4):
+    trace = Trace(task_id=str(uuid.uuid4())[:8])
     print(f"\n🎯 任务需求: {user_requirement}\n")
     
     messages = [
@@ -112,14 +115,24 @@ def coding_agent(user_requirement: str, max_retries: int = 4):
     
     for attempt in range(1, max_retries + 1):
         print(f"--- 🔄 尝试第 {attempt} 次生成 ---")
+
+        # 🌟 记录 LLM 耗时
+        llm_span = Span(f"LLM_Generation_Try{attempt}")
         
         try:
-            response = client.chat.completions.create(
-                model="deepseek-coder",
-                messages=messages,
-                temperature=0.1,
-                max_tokens=4096 # 🌟 防止长代码被截断
-            )
+            with llm_span:
+                response = client.chat.completions.create(
+                    model="deepseek-coder",
+                    messages=messages,
+                    temperature=0.1,
+                    max_tokens=4096 # 🌟 防止长代码被截断
+                )
+
+            # 🌟 记录 Token 消耗
+            usage = response.usage
+            trace.record_tokens(usage.prompt_tokens, usage.completion_tokens)
+            llm_span.set_attribute("tokens", f"in:{usage.prompt_tokens}, out:{usage.completion_tokens}")
+            trace.add_span(llm_span)
             
             raw_content = response.choices[0].message.content
             
@@ -145,10 +158,17 @@ def coding_agent(user_requirement: str, max_retries: int = 4):
             print("="*40)
             
             print("\n⚙️ 正在沙箱中执行 pytest 测试...")
-            success, log = run_test(code, test_code, requirements)
+            # 🌟 记录沙箱执行耗时
+            sandbox_span = Span(f"Sandbox_Execution_Try{attempt}")
+            with sandbox_span:
+                success, log = run_test(code, test_code, requirements)
+            
+            sandbox_span.set_attribute("success", success)
+            trace.add_span(sandbox_span)
             
             if success:
                 print("✅ 测试通过！Agent 任务完成。\n")
+                trace.print_report()  # 🌟 打印最终报告
                 return code, test_code
             else:
                 print("❌ 执行失败，捕获到以下报错：")
@@ -181,9 +201,11 @@ def coding_agent(user_requirement: str, max_retries: int = 4):
         except Exception as e:
             print(f"⚠️ API 请求发生严重异常: {e}")
             if attempt == max_retries:
+                trace.print_report()
                 return None, None
             
     print(f"\n🚨 达到最大重试次数 ({max_retries})，Agent 任务失败。\n")
+    trace.print_report()
     return None, None
 
 if __name__ == "__main__":
