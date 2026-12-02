@@ -1,0 +1,4 @@
+# 在项目根目录创建 pyproject.toml，并在沙箱注入时一起注入
+[tool.ruff]
+# 忽略 UP 系列（pyupgrade）规则，允许它写 typing.Dict
+ignore = ["UP035", "UP006"]

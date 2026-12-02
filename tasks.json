@@ -1,0 +1,22 @@
+[
+  {"id": "task_01", "req": "实现一个二分查找算法 `binary_search(arr, target)`，返回索引，找不到返回-1。"},
+  {"id": "task_02", "req": "实现一个 `retry` 装饰器，支持最大重试次数和指数退避。"},
+  {"id": "task_03", "req": "使用 pydantic 定义一个 `User` 模型，包含 id(int), name(str), email(str)。并写一个函数验证字典能否转为模型。"},
+  {"id": "task_04", "req": "实现一个环形队列 `RingBuffer`，支持固定大小，满了覆盖老数据。"},
+  {"id": "task_05", "req": "使用 requests 获取 `https://api.github.com` 的 headers 并返回。测试需要 mock。"},
+  {"id": "task_06", "req": "实现一个 LRU 缓存，自己实现双向链表，不使用 OrderedDict。"},
+  {"id": "task_07", "req": "实现一个日志清洗函数 `clean_logs(logs)`，过滤掉包含 'DEBUG' 的行，并返回去重后的列表。"},
+  {"id": "task_08", "req": "实现一个多线程下载器模拟器 `mock_download(urls)`，要求使用 ThreadPoolExecutor。"},
+  {"id": "task_09", "req": "实现一个字典深度合并函数 `deep_merge(dict1, dict2)`，遇到相同的 key 递归合并。"},
+  {"id": "task_10", "req": "实现一个 IP 地址合法性校验函数 `is_valid_ip(ip_str)`，支持 IPv4。"},
+  {"id": "task_11", "req": "实现一个滑动窗口限流器 `RateLimiter`。"},
+  {"id": "task_12", "req": "实现一个 RSA 加密/解密模拟流程（可以用简单的异或替代，重点测试类结构）。"},
+  {"id": "task_13", "req": "实现一个基于正则的 HTML 标签提取器 `extract_tags(html)`。"},
+  {"id": "task_14", "req": "实现一个单例模式（Singleton）装饰器。"},
+  {"id": "task_15", "req": "实现一个简单的状态机 `StateMachine`，支持状态转移。"},
+  {"id": "task_16", "req": "实现一个 CSV 解析器 `parse_csv(csv_string)`，不使用内置 csv 库。"},
+  {"id": "task_17", "req": "实现一个带超时功能的上下文管理器 `Timeout`。"},
+  {"id": "task_18", "req": "实现一个斐波那契数列生成器 `fib_gen(n)`，必须使用 yield。"},
+  {"id": "task_19", "req": "实现一个安全的密码哈希函数 `hash_password(pwd)`，并验证。"},
+  {"id": "task_20", "req": "实现一个文件路径规范化函数 `normalize_path(path)`。"}
+]

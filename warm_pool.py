@@ -1,4 +1,5 @@
 # warm_pool.py
+import atexit
 import docker
 import queue
 import threading
@@ -7,10 +8,24 @@ import time
 class WarmPoolManager:
     def __init__(self, image_name: str, pool_size: int = 2):
         self.client = docker.from_env()
+
+        # 🌟 启动自检：清理上次异常退出留下的僵尸容器
+        try:
+            old_containers = self.client.containers.list(all=True, filters={"label": "managed_by=agent_warm_pool"})
+            if old_containers:
+                print(f"⚠️ 发现 {len(old_containers)} 个历史遗留的僵尸容器，正在清理...")
+                for c in old_containers:
+                    c.remove(force=True)
+        except Exception as e:
+            pass
+
         self.image_name = image_name
         self.pool = queue.Queue(maxsize=pool_size)
         self.pool_size = pool_size
         self.lock = threading.Lock()
+
+        # 🌟 注册退出时的清理钩子
+        atexit.register(self.cleanup)
         
         print(f"🔥 初始化 Warm Pool (目标容量: {pool_size})...")
         for _ in range(pool_size):
@@ -34,6 +49,7 @@ class WarmPoolManager:
             cap_drop=["ALL"],
             user="nobody",
             working_dir="/workspace",
+            labels={"managed_by": "agent_warm_pool"}, # 🌟 打上专属标签
         )
         container.start()
         # 确保工作目录存在且权限正确
@@ -65,6 +81,17 @@ class WarmPoolManager:
             print(f"⚠️ 回收容器失败，直接销毁: {e}")
             try: container.remove(force=True)
             except: pass
+
+    def cleanup(self):
+        """退出时销毁所有池中容器"""
+        print("🧹 Worker 正在退出，开始销毁 Warm Pool 中的容器...")
+        while not self.pool.empty():
+            try:
+                container = self.pool.get_nowait()
+                container.remove(force=True)
+            except Exception as e:
+                pass
+        print("✅ 容器清理完毕。")
 
 # 🌟 全局单例：在 Celery 启动时初始化
 pool_manager = None

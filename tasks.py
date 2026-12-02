@@ -40,7 +40,11 @@ def extract_error_trace(error_log: str, max_chars: int = 3000) -> str:
         if (line.strip().startswith("E ") or 
             "Traceback (most recent call last)" in line or 
             re.search(r'(Error|Exception|Failed):', line) or
-            re.search(r'\.py:\d+', line)):
+            re.search(r'\.py:\d+', line) or
+            # 🌟 新增：匹配 Ruff 的 F841, E501 等规则代码
+            re.search(r'^[a-zA-Z]\d{3}', line.strip()) or 
+            # 🌟 新增：匹配 Mypy 的小写 error:（忽略大小写）
+            re.search(r'error:', line, re.IGNORECASE)):
             
             start_idx = max(0, i - 2) # 抓取前两行作为上下文
             if start_idx > last_extracted_idx:
@@ -114,7 +118,14 @@ def run_agent_task(self, requirement: str):
         print(f"\n🔄 Phase 3: 执行测试 (第 {attempt} 次)...")
         
         with Span(f"Sandbox_Eval_Try{attempt}") as s_eval:
-            success, state.error_log = run_test(state.code, state.test_code, state.requirements)
+            # 🌟 接收 4 个返回值
+            success, state.error_log, updated_code, updated_test_code = run_test(
+                state.code, state.test_code, state.requirements
+            )
+            # 🌟 同步回内存状态
+            state.code = updated_code
+            state.test_code = updated_test_code
+            
             s_eval.set_attribute("success", success)
         trace.add_span(s_eval)
 
@@ -137,8 +148,15 @@ def run_agent_task(self, requirement: str):
 
         # 🌟 核心：AST 提取调用链并切片
         error_lines = extract_call_chain_lines(compressed_error)
-        coder_code_for_fix = compress_code_with_ast(state.code, error_lines)
-        tester_code_for_fix = compress_code_with_ast(state.test_code, error_lines)
+
+        # 🌟 如果报错是静态检查失败，强制禁用 AST 压缩，全量给大模型看
+        if "静态检查失败" in compressed_error or "Ruff" in compressed_error or "Mypy" in compressed_error:
+            print("⚠️ 检测到静态检查错误，为保证全局修复，禁用 AST 切片。")
+            coder_code_for_fix = state.code
+            tester_code_for_fix = state.test_code
+        else:
+            coder_code_for_fix = compress_code_with_ast(state.code, error_lines)
+            tester_code_for_fix = compress_code_with_ast(state.test_code, error_lines)
         
         print(f"✂️ AST 压缩生效: 主代码 {len(state.code)} -> {len(coder_code_for_fix)} 字符 | 测试代码 {len(state.test_code)} -> {len(tester_code_for_fix)} 字符")
 
