@@ -39,10 +39,20 @@ if __name__ == "__main__":
         result = task.get()
         print(f"\n🏁 任务执行完毕！")
         print(f"最终结果状态: {result.get('status')}")
+        
         if result.get('status') == "SUCCESS":
             print("\n✅ 成功生成代码！\n")
-            print("="*40)
-            print(result.get('code'))
-            print("="*40)
+            
+            # 🌟 核心修复：支持打印多文件
+            files = result.get('files', {})
+            if files:
+                for filepath, content in files.items():
+                    print(f"📄 文件: {filepath}")
+                    print("=" * 40)
+                    print(content)
+                    print("=" * 40)
+            else:
+                print("⚠️ 任务成功，但未返回任何文件内容。")
+                
     except Exception as e:
         print(f"\n❌ Worker 执行发生异常: {e}")

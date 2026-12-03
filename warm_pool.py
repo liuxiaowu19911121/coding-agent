@@ -96,10 +96,10 @@ class WarmPoolManager:
 # 🌟 全局单例：在 Celery 启动时初始化
 pool_manager = None
 
-def init_pool(image_name: str, size: int = 2):
+def init_pool(image_name: str, pool_size: int = 2):
     global pool_manager
     if pool_manager is None:
-        pool_manager = WarmPoolManager(image_name, size)
+        pool_manager = WarmPoolManager(image_name, pool_size)
 
 def get_pool():
     return pool_manager
