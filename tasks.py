@@ -98,8 +98,10 @@ def run_agent_task(self, requirement: str):
     state.files.update(test_files)
 
     # Phase 3: Evaluation & Fixing Loop
-    max_retries = 3
+    max_retries = 5
     last_error_hash = None
+    # 在 Phase 3 循环外面加一个计数器
+    same_error_count = 0
     
     for attempt in range(1, max_retries + 1):
         print(f"\n🔄 Phase 3: 执行测试 (第 {attempt} 次)...")
@@ -122,6 +124,11 @@ def run_agent_task(self, requirement: str):
         normalized_error = re.sub(r'\.py:\d+', '.py', compressed_error)
         current_error_hash = hashlib.md5(normalized_error.encode('utf-8')).hexdigest()
         if current_error_hash == last_error_hash:
+            same_error_count += 1
+            if same_error_count >= 2:
+                print("🚨 连续两次报错完全一致，大模型已无计可施，强制中止以免浪费 Token！")
+                trace.print_report()
+                return {"status": "FAILED", "error": "连续死循环，强制熔断"}
             compressed_error = f"你上一次的修复完全无效！请彻底推翻思路。\n报错：\n{compressed_error}"
         last_error_hash = current_error_hash
 

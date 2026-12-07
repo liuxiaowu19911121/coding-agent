@@ -76,8 +76,12 @@ def run_test(files: dict[str, str], requirements: list = None, timeout: int = 15
                 info.mode = 0o666
                 tar.addfile(info, io.BytesIO(data))
         stream.seek(0)
-        # 🌟 核心修复：注入前强制清空 /workspace，防止上一任租客的脏数据干扰
-        container.exec_run("rm -rf /workspace/* /workspace/.[!.]* /workspace/..?*", user="root")
+        # 🌟 核弹级清理：彻底删除目录并重建，不留任何后患
+        # -mindepth 1 -delete 可以完美避开通配符扩展失败的问题
+        container.exec_run("find /workspace -mindepth 1 -delete", user="root")
+        container.exec_run("rm -rf /tmp/wheels", user="root")
+        container.exec_run("mkdir -p /workspace /tmp/wheels", user="root")
+        container.exec_run("chown -R nobody:nogroup /workspace /tmp/wheels", user="root")
         container.put_archive('/workspace', stream)
 
         # 注入依赖并安装
@@ -149,7 +153,13 @@ def run_test(files: dict[str, str], requirements: list = None, timeout: int = 15
             return False, f"[静态检查失败 - Ruff]\n{ruff_res.output.decode('utf-8')}", updated_files
 
         # 3. Mypy 检查
-        mypy_res = container.exec_run(cmd="mypy --ignore-missing-imports .", workdir="/workspace", user="nobody")
+        print("🔍 正在执行类型检查 (Mypy)...")
+        mypy_res = container.exec_run(
+            # 🌟 强制要求 Mypy 使用显式的包基础路径
+            cmd="env MYPYPATH=/workspace mypy --ignore-missing-imports --explicit-package-bases .",
+            workdir="/workspace",
+            user="nobody"
+        )
         if mypy_res.exit_code != 0:
             return False, f"[静态检查失败 - Mypy]\n{mypy_res.output.decode('utf-8')}", updated_files
 

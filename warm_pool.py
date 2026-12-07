@@ -68,9 +68,9 @@ class WarmPoolManager:
     def release(self, container):
         """清理环境并将容器放回池中"""
         try:
-            # 🌟 核心：强力清理上一轮的垃圾数据，防止污染
-            container.exec_run("rm -rf /workspace/* /workspace/.[!.]* /workspace/..?*", user="root")
-            container.exec_run("rm -rf /tmp/wheels/*", user="root")
+            # 用 find 彻底清空
+            container.exec_run("find /workspace -mindepth 1 -delete", user="root")
+            container.exec_run("rm -rf /tmp/wheels", user="root")
             
             if self.pool.full():
                 # 池子满了，多余的直接销毁（缩容）
