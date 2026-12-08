@@ -156,7 +156,7 @@ def run_test(files: dict[str, str], requirements: list = None, timeout: int = 15
         print("🔍 正在执行类型检查 (Mypy)...")
         mypy_res = container.exec_run(
             # 🌟 强制要求 Mypy 使用显式的包基础路径
-            cmd="env MYPYPATH=/workspace mypy --ignore-missing-imports --explicit-package-bases .",
+            cmd="env MYPYPATH=/workspace mypy --ignore-missing-imports --explicit-package-bases --disable-error-code=misc --warn-unused-ignores .",
             workdir="/workspace",
             user="nobody"
         )

@@ -38,16 +38,15 @@ def extract_multi_file_call_chains(error_log: str) -> dict[str, list[int]]:
 
 def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]], error_log: str) -> dict[str, str]:
     """
-    多文件 AST 切片：保留报错涉及的文件，并自动追溯其依赖的上游文件。
+    多文件 AST 切片：保留报错涉及的文件，并自动追溯其依赖的上游/下游文件。
     """
-    # 如果是导入错误，AST 找不到行号，直接给全量，让大模型自己找路径
     if "ImportError" in error_log or "ModuleNotFoundError" in error_log:
         return files
         
     repo_map = RepoMapper(files)
     compressed_files = {}
     
-    # 记录需要溯源的符号（全路径，如 src.utils_a.processor）
+    # 记录需要溯源的符号（既包含全路径，也包含短名称）
     required_symbols = set()
 
     # 1. 基础切片：根据行号切出报错函数
@@ -66,12 +65,10 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
         essential_nodes = []
         target_nodes = set()
 
-        # 保留所有 import 和全局变量
         for node in tree.body:
             if isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)):
                 essential_nodes.append(node)
 
-        # 寻找命中行号的函数/类
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 start_line = node.lineno
@@ -79,13 +76,13 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
                 for err_line in error_lines:
                     if start_line <= err_line <= end_line:
                         target_nodes.add(node)
-                        # 🌟 提取完整调用链（处理直接调用和属性调用）
+                        
+                        # 提取完整调用链
                         for child in ast.walk(node):
                             if isinstance(child, ast.Call):
                                 if isinstance(child.func, ast.Name):
                                     required_symbols.add(child.func.id)
                                 elif isinstance(child.func, ast.Attribute):
-                                    # 顺着属性链向上爬，拼接完整路径
                                     chain = []
                                     curr = child.func
                                     while isinstance(curr, ast.Attribute):
@@ -96,7 +93,6 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
                                     
                                     full_path = ".".join(chain)
                                     required_symbols.add(full_path)
-                                    # 同时也把最后的函数名加进去（提高兜底命中率）
                                     if len(chain) > 1:
                                         required_symbols.add(chain[-1])
                             elif isinstance(child, ast.Name):
@@ -120,17 +116,72 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
     if not compressed_files:
         print("⚠️ AST 切片未命中任何代码，降级为全量下发。")
         return files
+    
+    # ================= 🌟 新增：属性缺失溯源（精准提取 + 骨架降级） =================
+    if "has no attribute" in error_log:
+        import re
+        # 升级正则：同时提取模块名和缺失的属性名
+        # 例如匹配：Module "src.validators" has no attribute "PositiveIntValidator"
+        missing_info = re.findall(r'Module "([^"]+)" has no attribute "([^"]+)"', error_log)
+        
+        for mod, missing_attr in missing_info:
+            target_file = mod.replace(".", "/") + ".py"
+            if target_file in files and target_file not in compressed_files:
+                raw_code = files[target_file]
+                
+                # 🌟 进阶策略：如果文件不大（<3000字符），直接全量；如果太大，提取骨架
+                if len(raw_code) < 3000:
+                    compressed_files[target_file] = raw_code
+                    print(f"🔗 属性缺失溯源生效，全量拉入小文件模块: {target_file} (缺失: {missing_attr})")
+                else:
+                    try:
+                        tree = ast.parse(raw_code)
+                        skeleton_nodes = []
+                        
+                        # 提取 import
+                        for node in tree.body:
+                            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                                skeleton_nodes.append(node)
+                        
+                        # 提取类/函数骨架
+                        for node in tree.body:
+                            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                                # 对于类，我们保留类定义，但把里面的函数体替换为 pass (剥离实现)
+                                # 为了简单，这里可以直接用 ast.unparse 原样输出类/函数，或者做一个简单的清空
+                                # 真实工业场景会用 LibCST 来保留签名剔除方法体
+                                skeleton_nodes.append(node)
+                                
+                        skeleton_module = ast.Module(body=skeleton_nodes, type_ignores=[])
+                        skeleton_code = ast.unparse(skeleton_module)
+                        
+                        # 添加占位注释提示大模型
+                        skeleton_code = f"# [Infra Note] 此处缺失了类/函数: {missing_attr}，请参照现有结构在此文件中补齐。\n" + skeleton_code
+                        compressed_files[target_file] = skeleton_code
+                        print(f"✂️ 属性缺失溯源生效，骨架化拉入大文件模块: {target_file} (缺失: {missing_attr})")
+                    except SyntaxError:
+                        compressed_files[target_file] = raw_code
 
-    # 2. 🌟 跨文件精准溯源
+    # ================= 2. 🌟 核心：双向溯源（正向找定义 + 反向找调用方） =================
     additional_files_to_add = set()
+    
     for filepath in list(compressed_files.keys()):
         for sym_name in required_symbols:
-            # 调用最新的最长前缀匹配方法
+            # A. 正向溯源：找定义的源文件
             resolved = repo_map.resolve_symbol(filepath, sym_name)
             if resolved:
                 sym_file, _ = resolved
                 if sym_file not in compressed_files:
                     additional_files_to_add.add(sym_file)
+                    
+            # B. 反向溯源（阶段四）：找受影响的调用方
+            if "incompatible type" in error_log or "has no attribute" in error_log or "argument" in error_log:
+                # 这里的 sym_name 可能是全路径（如 src.utils_a.process），也可能是短名
+                # 传入 get_impact_files 后，它会优先做全路径精确匹配，查不到再降级查短名
+                impact_files = repo_map.get_impact_files(sym_name)
+                for imp_file in impact_files:
+                    if imp_file not in compressed_files:
+                        additional_files_to_add.add(imp_file)
+                        print(f"🔗 影响面分析生效，锁定上游调用文件: {imp_file}")
 
     # 3. 对溯源到的依赖文件进行二次精准切片
     for add_file in additional_files_to_add:
@@ -140,19 +191,17 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
                 dep_tree = ast.parse(raw_dep_code)
                 essential_dep_nodes = []
                 
-                # 保留 import 和全局变量
                 for node in dep_tree.body:
                     if isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)):
                         essential_dep_nodes.append(node)
                 
-                # 只保留被调用的真实函数/类
                 for node in dep_tree.body:
                     if hasattr(node, 'name') and node.name in required_symbols:
                         essential_dep_nodes.append(node)
                 
                 dep_module = ast.Module(body=essential_dep_nodes, type_ignores=[])
                 compressed_files[add_file] = ast.unparse(dep_module)
-                print(f"🔗 符号溯源(作用域感知)生效，自动补充并精准切片依赖: {add_file}")
+                print(f"🔗 符号溯源生效，自动补充并精准切片依赖: {add_file}")
                 
             except SyntaxError:
                 compressed_files[add_file] = raw_dep_code

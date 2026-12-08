@@ -5,10 +5,12 @@ class RepoMapper:
     def __init__(self, files: dict[str, str]):
         self.files = files
         self.module_symbols = {}
+        # 🌟 反向调用图升级：{全路径或模块名: {调用方文件集合}}
+        self.reverse_callers = {}
         self.build_map()
 
     def build_map(self):
-        """构建基于模块路径的符号表（node.name 永远只是纯函数名）"""
+        """构建基于模块路径的符号表与高精度反向调用图"""
         for filepath, code in self.files.items():
             if not filepath.endswith(".py"):
                 continue
@@ -18,11 +20,83 @@ class RepoMapper:
             
             try:
                 tree = ast.parse(code)
-                for node in tree.body:
-                    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                        self.module_symbols[module_name][node.name] = node
             except SyntaxError:
                 continue
+
+            # 1. 收集当前文件的所有定义
+            for node in tree.body:
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self.module_symbols[module_name][node.name] = node
+            
+            # 2. 提取当前文件的导入别名映射表
+            local_imports = {}
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom):
+                    # from src.utils import process as p
+                    for alias in node.names:
+                        local_name = alias.asname or alias.name
+                        # 记录: p -> src.utils.process
+                        local_imports[local_name] = f"{node.module}.{alias.name}"
+                elif isinstance(node, ast.Import):
+                    # import src.utils_a as ua
+                    for alias in node.names:
+                        local_name = alias.asname or alias.name
+                        # 记录: ua -> src.utils_a
+                        local_imports[local_name] = alias.name
+
+            # 3. 提取当前文件的所有 Call 节点，并结合导入表还原全路径
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    called_name = None
+                    
+                    # 情况 A：直接调用 process()
+                    if isinstance(node.func, ast.Name):
+                        func_name = node.func.id
+                        # 🌟 查导入表还原全路径，查不到就保留原样
+                        called_name = local_imports.get(func_name, func_name)
+                    
+                    # 情况 B：属性调用 utils_a.process() 或 src.utils_a.process()
+                    elif isinstance(node.func, ast.Attribute):
+                        chain = []
+                        curr = node.func
+                        while isinstance(curr, ast.Attribute):
+                            chain.insert(0, curr.attr)
+                            curr = curr.value
+                        if isinstance(curr, ast.Name):
+                            chain.insert(0, curr.id)
+                        
+                        # 拼出字面量（如 ua.process）
+                        raw_call = ".".join(chain)
+                        root_name = chain[0]
+                        
+                        # 🌟 查导入表还原根节点，比如 ua 换成 src.utils_a
+                        if root_name in local_imports:
+                            real_root = local_imports[root_name]
+                            real_call = real_root + "." + ".".join(chain[1:])
+                            called_name = real_call
+                        else:
+                            called_name = raw_call
+                            
+                    if called_name:
+                        if called_name not in self.reverse_callers:
+                            self.reverse_callers[called_name] = set()
+                        self.reverse_callers[called_name].add(filepath)
+                        
+                        # 🌟 兜底：保留短名映射，防止因为写错路径导致查不到
+                        short_name = called_name.split('.')[-1]
+                        if short_name not in self.reverse_callers:
+                            self.reverse_callers[short_name] = set()
+                        self.reverse_callers[short_name].add(filepath)
+
+    def get_impact_files(self, symbol_name: str) -> list[str]:
+        """获取所有调用了该符号的文件路径（支持全路径精确匹配）"""
+        # 优先尝试全路径精确匹配
+        if symbol_name in self.reverse_callers:
+            return list(self.reverse_callers[symbol_name])
+        
+        # 退化到短名称匹配
+        short_name = symbol_name.split('.')[-1]
+        return list(self.reverse_callers.get(short_name, set()))
 
     def resolve_symbol(self, current_filepath: str, symbol_name: str):
         """

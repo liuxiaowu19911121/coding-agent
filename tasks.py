@@ -6,6 +6,7 @@ from celery import Celery
 from openai import OpenAI
 from dotenv import load_dotenv
 
+import ast
 import prompts
 from executor import run_test
 from tracer import Trace, Span
@@ -118,6 +119,27 @@ def run_agent_task(self, requirement: str):
             return {"status": "SUCCESS", "files": state.files}
 
         compressed_error = extract_error_trace(state.error_log)
+        if "has no attribute" in compressed_error:
+            missing_matches = re.findall(r'Module "([^"]+)" has no attribute "([^"]+)"', compressed_error)
+            
+            hint = "\n【系统排障提示】检测到属性缺失报错。请排查以下可能：\n"
+            hint += "1. 拼写是否一致？\n"
+            hint += "2. 是否导错了模块？该属性可能定义在其他文件中。\n"
+            hint += "3. 如果确实需要新功能，请在对应的源文件中补充定义，或使用已有的最接近类名。\n"
+            
+            # 🌟 高级辅助：如果开启了 RepoMap，我们甚至可以找出目标文件里现存的相似类名推荐给大模型
+            for mod, attr in missing_matches:
+                target_file = mod.replace(".", "/") + ".py"
+                if target_file in state.files:
+                    try:
+                        tree = ast.parse(state.files[target_file])
+                        existing_classes = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
+                        if existing_classes:
+                            hint += f"4. 目标文件 {target_file} 中现存的类有：{', '.join(existing_classes)}。请确认是否拼写错误或应该复用。\n"
+                    except:
+                        pass
+                        
+            compressed_error = hint + "\n" + compressed_error
         print(f"\n❌ 执行失败，提取到的报错日志如下:\n{'='*30}\n{compressed_error}\n{'='*30}")
         
         # 熔断
@@ -149,7 +171,7 @@ def run_agent_task(self, requirement: str):
 
         # Fixer Coder
         print("🛠️ 唤醒 Fixer 修复主逻辑...")
-        fix_code_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n涉及报错的相关代码：\n{sliced_files_str}\n请仔细检查测试文件的导入路径（如是否漏了 `from src.xxx`），或者主代码是否缺失。请修复并返回文件。"
+        fix_code_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n涉及报错及受影响的代码：\n{sliced_files_str}\n【排障要求】1. 请重点检查 `src/contracts.py` 中的接口契约。2. 如果是因为修改了函数签名导致其他文件报错，请**一并返回所有需要修改的受影响文件**。请修复并返回。提示：系统检测到了 'has no attribute' 报错，并已为你拉取了缺失属性所在的源文件。如果你发现缺少某个类或函数，请**立即在该源文件中补充完整**，绝对不允许通过删除导入或改名来逃避！"
         fixed_code_out = call_llm(prompts.FIXER_CODER_PROMPT, fix_code_prompt, trace, f"Fixer_Code_Try{attempt}")
         fixed_files = parse_multi_files(fixed_code_out)
         
