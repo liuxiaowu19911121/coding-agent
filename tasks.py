@@ -114,9 +114,29 @@ def run_agent_task(self, requirement: str):
         trace.add_span(s_eval)
 
         if success:
-            print("✅ 测试通过！")
-            trace.print_report()
-            return {"status": "SUCCESS", "files": state.files}
+            # 🌟 新增 Phase 4：测试通过后，进入独立的 Reviewer Agent 审查
+            print("✅ 测试通过！正在唤醒 Reviewer Agent 进行深度代码审查...")
+            
+            # 把目前的完整代码发给 Reviewer
+            full_code_str = "\n\n".join([f"### FILE: {k}\n```python\n{v}\n```" for k, v in state.files.items()])
+            
+            reviewer_out = call_llm(
+                prompts.REVIEWER_PROMPT, 
+                f"原始需求：\n{requirement}\n\n当前代码：\n{full_code_str}", 
+                trace, f"Reviewer_Try{attempt}"
+            )
+            
+            if "---REVIEW_FAIL---" in reviewer_out:
+                print("❌ Reviewer 发现了严重漏洞，打回重写！")
+                # 提取审查意见，作为新的 Error 塞给 Fixer
+                review_error = reviewer_out.split("---REVIEW_FAIL---")[1].split("---END_REVIEW_FAIL---")[0].strip()
+                state.error_log = f"【代码审查未通过】\n{review_error}"
+                
+                # 这里不 return，继续走下面的 Fixer 流程
+            else:
+                print("✅ 测试通过！")
+                trace.print_report()
+                return {"status": "SUCCESS", "files": state.files}
 
         compressed_error = extract_error_trace(state.error_log)
         if "has no attribute" in compressed_error:
@@ -140,6 +160,32 @@ def run_agent_task(self, requirement: str):
                         pass
                         
             compressed_error = hint + "\n" + compressed_error
+        # 🌟 新增：如果发现未定义报错，强制引导大模型去补定义
+        if "Undefined name" in compressed_error or "is not defined" in compressed_error:
+            compressed_error = (
+                "【Infra提示】检测到未定义的函数或变量。如果这是你自己引入的辅助函数，"
+                "请必须在本文件内补全 `def xxx(...):` 定义，绝对不要通过增加 import 来欺骗系统！\n" 
+                + compressed_error
+            )
+        # 未定义报错增强
+        if "NameError" in compressed_error or "Undefined name" in compressed_error or "is not defined" in compressed_error:
+            # 提取出缺失的变量名
+            missing_vars = re.findall(r"name '([^']+)' is not defined", compressed_error)
+            if not missing_vars:
+                missing_vars = re.findall(r"Undefined name `([^`]+)`", compressed_error)
+                
+            var_hint = ""
+            for v in missing_vars:
+                # 如果变量名是大写的，大概率是常量
+                if v.isupper():
+                    var_hint += f"  - 系统检测到你使用了未定义的常量 `{v}`。请务必在文件顶部补全其定义（例如 `{v} = 10000.0`）！\n"
+                else:
+                    var_hint += f"  - 系统检测到你使用了未定义的变量/函数 `{v}`。请务必在当前文件内补全定义！\n"
+
+            compressed_error = (
+                "【Infra提示】检测到未定义的函数或变量，绝对不要通过增加无关的 import 来欺骗系统！请补齐以下定义：\n"
+                + var_hint + "\n" + compressed_error
+            )
         print(f"\n❌ 执行失败，提取到的报错日志如下:\n{'='*30}\n{compressed_error}\n{'='*30}")
         
         # 熔断
@@ -167,11 +213,68 @@ def run_agent_task(self, requirement: str):
 
         # 组装发给 LLM 的局部上下文
         file_tree_str = "\n".join([f"- {k}" for k in state.files.keys()])
-        sliced_files_str = "\n\n".join([f"### FILE: {k}\n```python\n{v}\n```" for k, v in sliced_files.items()])
+
+        # =====================================================================
+        # 🌟 核心升级：基于 Kahn 算法的真实 DAG 拓扑排序
+        # =====================================================================
+        adj_list = {f: set() for f in sliced_files.keys()}
+        in_degree = {f: 0 for f in sliced_files.keys()}
+        
+        # 1. 构建依赖图 (被依赖方 -> 依赖方)
+        for f, code in sliced_files.items():
+            try:
+                tree = ast.parse(code)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.module:
+                        # 将 import 的模块转换为文件路径 (如 src.models -> src/models.py)
+                        mod_path = node.module.replace(".", "/") + ".py"
+                        if mod_path in sliced_files:
+                            adj_list[mod_path].add(f)  # mod_path 被 f 依赖
+                            in_degree[f] += 1          # f 的入度 +1
+                    elif isinstance(node, ast.Import):
+                        for alias in node.names:
+                            mod_path = alias.name.replace(".", "/") + ".py"
+                            if mod_path in sliced_files:
+                                adj_list[mod_path].add(f)
+                                in_degree[f] += 1
+            except SyntaxError:
+                pass
+
+        # 2. 初始化队列（入度为 0 的节点）
+        queue = [f for f in sliced_files.keys() if in_degree[f] == 0]
+        queue.sort() # 仅在初始时排序一次，保证起始节点顺序稳定
+        sorted_files = []
+
+        # 3. Kahn 算法遍历
+        while queue:
+            curr = queue.pop(0)
+            sorted_files.append(curr)
+            
+            # 对当前节点的下游节点，收集本轮新入度为 0 的节点
+            newly_added = []
+            for dependent_file in adj_list[curr]:
+                in_degree[dependent_file] -= 1
+                if in_degree[dependent_file] == 0:
+                    newly_added.append(dependent_file)
+            
+            # 对新加入的平级节点按字母序排列后，追加到队尾
+            newly_added.sort()
+            queue.extend(newly_added)
+
+        # 4. 循环依赖兜底
+        if len(sorted_files) < len(sliced_files):
+            remaining = set(sliced_files.keys()) - set(sorted_files)
+            sorted_files.extend(sorted(list(remaining)))
+            
+        print(f"📊 拓扑排序完成，修复顺序: {sorted_files}")
+        # 5. 按照拓扑顺序组装 Prompt
+        sliced_files_str = ""
+        for k in sorted_files:
+            sliced_files_str += f"### FILE: {k}\n```python\n{sliced_files[k]}\n```\n\n"
 
         # Fixer Coder
         print("🛠️ 唤醒 Fixer 修复主逻辑...")
-        fix_code_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n涉及报错及受影响的代码：\n{sliced_files_str}\n【排障要求】1. 请重点检查 `src/contracts.py` 中的接口契约。2. 如果是因为修改了函数签名导致其他文件报错，请**一并返回所有需要修改的受影响文件**。请修复并返回。提示：系统检测到了 'has no attribute' 报错，并已为你拉取了缺失属性所在的源文件。如果你发现缺少某个类或函数，请**立即在该源文件中补充完整**，绝对不允许通过删除导入或改名来逃避！"
+        fix_code_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n当前需要修复的相关代码（已通过 Kahn 算法按 **底层被依赖方 -> 上层依赖方** 的真实拓扑顺序严格排序）：\n{sliced_files_str}\n【Infra 修复死命令 - 拓扑自洽】1. **自上而下修复**：请先确认最底层契约（如 contracts.py, base.py）的参数和类型是完全正确且符合需求的，然后再去修复上层的调用方。2. **一次性输出**：如果你修改了底层契约的签名，请务必一次性返回所有需要同步修改的调用方文件。3. **禁止震荡**：绝对禁止在底层和上层之间来回修改类型。一旦你在底层定死了类型，上层必须无条件服从。4. **【属性缺失特判】**：如果系统提示了 'has no attribute' 报错，并已拉取了源文件，请立即在源文件中补充定义，绝对不要通过删除导入来逃避。"
         fixed_code_out = call_llm(prompts.FIXER_CODER_PROMPT, fix_code_prompt, trace, f"Fixer_Code_Try{attempt}")
         fixed_files = parse_multi_files(fixed_code_out)
         
@@ -182,7 +285,7 @@ def run_agent_task(self, requirement: str):
 
         # Fixer Tester
         print("🛠️ 唤醒 Fixer 修复测试用例...")
-        fix_test_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n涉及报错的相关代码：\n{sliced_files_str}\n请注意导入路径是否与项目文件树匹配。修复并返回测试文件。"
+        fix_test_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n当前需要修复的相关代码（已按拓扑顺序严格排序）：\n{sliced_files_str}\n【Infra 修复死命令 - 拓扑自洽】请仔细核对上述已修正的底层契约和实现，同步修改测试用例，确保测试断言和参数类型与底层实现绝对一致。返回需要修改的测试文件。"
         fixed_test_out = call_llm(prompts.FIXER_TESTER_PROMPT, fix_test_prompt, trace, f"Fixer_Test_Try{attempt}")
         fixed_test_files = parse_multi_files(fixed_test_out)
         

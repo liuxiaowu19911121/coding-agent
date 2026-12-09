@@ -5,6 +5,8 @@ import io
 import tempfile
 import shutil
 import time
+import ast
+import builtins
 from warm_pool import init_pool, get_pool
 
 IMAGE_NAME = "agent-sandbox-base:v2"
