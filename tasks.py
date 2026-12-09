@@ -6,9 +6,14 @@ from celery import Celery
 from openai import OpenAI
 from dotenv import load_dotenv
 
+import asyncio
+import json
+import threading
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from mcp import Client # v2 的一等公民
 import ast
 import prompts
-from executor import run_test
 from tracer import Trace, Span
 from ast_compressor import extract_multi_file_call_chains, compress_multi_files, stitch_multi_files
 
@@ -24,8 +29,6 @@ class AgentState:
         self.files = {}
         self.error_log = ""
         self.requirements = []
-
-# tasks.py
 
 def parse_multi_files(text: str) -> dict:
     files = {}
@@ -75,6 +78,57 @@ def call_llm(system_prompt, user_content, trace, span_name):
     trace.add_span(span)
     return response.choices[0].message.content
 
+# ================= 🌟 MCP 异步通信安全隔离模块 =================
+class MCPAsyncExecutor:
+    def __init__(self, max_workers=5):
+        # 专用线程池
+        self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="MCP_Worker")
+        # 线程本地存储，保证每个线程有且仅有一个常驻 Loop
+        self._local = threading.local()
+
+    def _get_loop(self):
+        """获取当前线程专属的 Event Loop，如果没有则创建并常驻"""
+        if not hasattr(self._local, "loop"):
+            self._local.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._local.loop)
+        return self._local.loop
+
+    def execute(self, coro):
+        """同步方法：将协程投递到线程池执行并等待结果"""
+        def _run_in_thread():
+            loop = self._get_loop()
+            # 在常驻 Loop 中执行协程
+            return loop.run_until_complete(coro)
+
+        # 提交给线程池，future.result() 会阻塞当前 Celery 线程，直到执行完毕
+        future = self.executor.submit(_run_in_thread)
+        return future.result()
+    
+# 全局单例
+mcp_executor = MCPAsyncExecutor(max_workers=5)
+
+def call_mcp_sandbox(files: dict, requirements: list) -> tuple[bool, str, dict]:
+    """作为 MCP Client，请求远程的 Agent-Sandbox 服务 (基于 MCP 2.x)"""
+    args = {"files": files, "requirements": requirements}
+    
+    async def _async_call():
+        # 🌟 核心修改：连接到 /mcp 端点
+        async with Client("http://127.0.0.1:8000/mcp") as mcp_client:
+            res = await mcp_client.call_tool("run_sandbox_test", arguments=args)
+            
+            if hasattr(res, 'content') and len(res.content) > 0:
+                return json.loads(res.content[0].text)
+            return {"success": False, "error_log": "MCP Server 返回了空内容", "updated_files": files}
+                
+    try:
+        # 使用安全线程运行异步函数
+        res_dict = mcp_executor.execute(_async_call())
+        return res_dict["success"], res_dict["error_log"], res_dict["updated_files"]
+    except Exception as e:
+        # 网络异常兜底
+        print(f"❌ [Celery] MCP 网络调用失败:\n{traceback.format_exc()}")
+        return False, f"MCP Server 网络调用失败: {str(e)}", files
+
 @app.task(bind=True, max_retries=0)
 def run_agent_task(self, requirement: str):
     trace = Trace(task_id=self.request.id)
@@ -108,7 +162,9 @@ def run_agent_task(self, requirement: str):
         print(f"\n🔄 Phase 3: 执行测试 (第 {attempt} 次)...")
         
         with Span(f"Sandbox_Eval_Try{attempt}") as s_eval:
-            success, state.error_log, updated_files = run_test(state.files, state.requirements)
+            # 🌟 测试同步调用sanbox改为mcp方式调用
+            #success, state.error_log, updated_files = run_test(state.files, state.requirements)
+            success, state.error_log, updated_files = call_mcp_sandbox(state.files, state.requirements)
             state.files = updated_files
             s_eval.set_attribute("success", success)
         trace.add_span(s_eval)
