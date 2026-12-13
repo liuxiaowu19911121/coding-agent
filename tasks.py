@@ -22,13 +22,22 @@ app = Celery('agent_tasks', broker='redis://localhost:6379/0', backend='redis://
 app.conf.update(worker_concurrency=2, worker_prefetch_multiplier=1)
 client = OpenAI(api_key=os.getenv("DEEPSEEK_API_KEY"), base_url="https://api.deepseek.com/v1")
 
+# tasks.py
 class AgentState:
-    def __init__(self, requirement):
+    def __init__(self, requirement: str):
         self.requirement = requirement
         self.plan = ""
         self.files = {}
-        self.error_log = ""
         self.requirements = []
+        
+        # 🌟 状态机核心属性
+        self.phase = "PLANNING"
+        self.attempt = 1
+        self.max_attempts = 5
+        self.error_log = ""
+        self.last_error_hash = None
+        self.same_error_count = 0
+        self.is_success = False
 
 def parse_multi_files(text: str) -> dict:
     files = {}
@@ -129,14 +138,12 @@ def call_mcp_sandbox(files: dict, requirements: list) -> tuple[bool, str, dict]:
         print(f"❌ [Celery] MCP 网络调用失败:\n{traceback.format_exc()}")
         return False, f"MCP Server 网络调用失败: {str(e)}", files
 
-@app.task(bind=True, max_retries=0)
-def run_agent_task(self, requirement: str):
-    trace = Trace(task_id=self.request.id)
-    state = AgentState(requirement)
-    print(f"\n[Worker] 开始处理任务: {trace.task_id}")
-    
-    # Phase 1 & 2
-    state.plan = call_llm(prompts.PLANNER_PROMPT, requirement, trace, "Planner")
+# tasks.py
+
+def handle_planning(state: AgentState, trace: Trace):
+    """处理规划、初始编码和测试代码生成"""
+    print("\n🧠 [Phase 1 & 2] Planning & Coding...")
+    state.plan = call_llm(prompts.PLANNER_PROMPT, state.requirement, trace, "Planner")
     
     coder_out = call_llm(prompts.CODER_PROMPT, f"规划如下：\n{state.plan}", trace, "Coder_Init")
     req_match = re.search(r'---REQUIREMENTS---(.*?)---END_REQUIREMENTS---', coder_out, re.DOTALL)
@@ -145,211 +152,242 @@ def run_agent_task(self, requirement: str):
     state.files = parse_multi_files(coder_out)
     
     if not state.files:
-        trace.print_report()
-        return {"status": "FAILED", "error": "大模型未生成任何有效文件"}
+        print("⚠️ 大模型未生成任何有效文件，直接失败。")
+        state.phase = "FAILED"
+        return
 
     tester_out = call_llm(prompts.TESTER_PROMPT, f"主逻辑代码：\n{state.files}\n依赖库：{state.requirements}", trace, "Tester_Init")
     test_files = parse_multi_files(tester_out)
     state.files.update(test_files)
-
-    # Phase 3: Evaluation & Fixing Loop
-    max_retries = 5
-    last_error_hash = None
-    # 在 Phase 3 循环外面加一个计数器
-    same_error_count = 0
     
-    for attempt in range(1, max_retries + 1):
-        print(f"\n🔄 Phase 3: 执行测试 (第 {attempt} 次)...")
-        
-        with Span(f"Sandbox_Eval_Try{attempt}") as s_eval:
-            # 🌟 测试同步调用sanbox改为mcp方式调用
-            #success, state.error_log, updated_files = run_test(state.files, state.requirements)
-            success, state.error_log, updated_files = call_mcp_sandbox(state.files, state.requirements)
-            state.files = updated_files
-            s_eval.set_attribute("success", success)
-        trace.add_span(s_eval)
+    # 流转到测试验证阶段
+    state.phase = "EVALUATING"
 
-        if success:
-            # 🌟 新增 Phase 4：测试通过后，进入独立的 Reviewer Agent 审查
-            print("✅ 测试通过！正在唤醒 Reviewer Agent 进行深度代码审查...")
-            
-            # 把目前的完整代码发给 Reviewer
-            full_code_str = "\n\n".join([f"### FILE: {k}\n```python\n{v}\n```" for k, v in state.files.items()])
-            
-            reviewer_out = call_llm(
-                prompts.REVIEWER_PROMPT, 
-                f"原始需求：\n{requirement}\n\n当前代码：\n{full_code_str}", 
-                trace, f"Reviewer_Try{attempt}"
-            )
-            
-            if "---REVIEW_FAIL---" in reviewer_out:
-                print("❌ Reviewer 发现了严重漏洞，打回重写！")
-                # 提取审查意见，作为新的 Error 塞给 Fixer
-                review_error = reviewer_out.split("---REVIEW_FAIL---")[1].split("---END_REVIEW_FAIL---")[0].strip()
-                state.error_log = f"【代码审查未通过】\n{review_error}"
-                
-                # 这里不 return，继续走下面的 Fixer 流程
-            else:
-                print("✅ 测试通过！")
-                trace.print_report()
-                return {"status": "SUCCESS", "files": state.files}
 
+def handle_evaluating(state: AgentState, trace: Trace):
+    """执行沙箱测试，并处理失败时的错误提取与熔断"""
+    print(f"\n🔄 [Phase 3] 执行沙箱测试 (第 {state.attempt} 次)...")
+    
+    with Span(f"Sandbox_Eval_Try{state.attempt}") as s_eval:
+        success, state.error_log, updated_files = call_mcp_sandbox(state.files, state.requirements)
+        state.files = updated_files
+        s_eval.set_attribute("success", success)
+    trace.add_span(s_eval)
+
+    if success:
+        # 测试通过，流转到 Review 阶段
+        state.phase = "REVIEWING"
+    else:
+        # 测试失败，提取报错并做熔断判断
         compressed_error = extract_error_trace(state.error_log)
-        if "has no attribute" in compressed_error:
-            missing_matches = re.findall(r'Module "([^"]+)" has no attribute "([^"]+)"', compressed_error)
-            
-            hint = "\n【系统排障提示】检测到属性缺失报错。请排查以下可能：\n"
-            hint += "1. 拼写是否一致？\n"
-            hint += "2. 是否导错了模块？该属性可能定义在其他文件中。\n"
-            hint += "3. 如果确实需要新功能，请在对应的源文件中补充定义，或使用已有的最接近类名。\n"
-            
-            # 🌟 高级辅助：如果开启了 RepoMap，我们甚至可以找出目标文件里现存的相似类名推荐给大模型
-            for mod, attr in missing_matches:
-                target_file = mod.replace(".", "/") + ".py"
-                if target_file in state.files:
-                    try:
-                        tree = ast.parse(state.files[target_file])
-                        existing_classes = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
-                        if existing_classes:
-                            hint += f"4. 目标文件 {target_file} 中现存的类有：{', '.join(existing_classes)}。请确认是否拼写错误或应该复用。\n"
-                    except:
-                        pass
-                        
-            compressed_error = hint + "\n" + compressed_error
-        # 🌟 新增：如果发现未定义报错，强制引导大模型去补定义
-        if "Undefined name" in compressed_error or "is not defined" in compressed_error:
-            compressed_error = (
-                "【Infra提示】检测到未定义的函数或变量。如果这是你自己引入的辅助函数，"
-                "请必须在本文件内补全 `def xxx(...):` 定义，绝对不要通过增加 import 来欺骗系统！\n" 
-                + compressed_error
-            )
-        # 未定义报错增强
-        if "NameError" in compressed_error or "Undefined name" in compressed_error or "is not defined" in compressed_error:
-            # 提取出缺失的变量名
-            missing_vars = re.findall(r"name '([^']+)' is not defined", compressed_error)
-            if not missing_vars:
-                missing_vars = re.findall(r"Undefined name `([^`]+)`", compressed_error)
-                
-            var_hint = ""
-            for v in missing_vars:
-                # 如果变量名是大写的，大概率是常量
-                if v.isupper():
-                    var_hint += f"  - 系统检测到你使用了未定义的常量 `{v}`。请务必在文件顶部补全其定义（例如 `{v} = 10000.0`）！\n"
-                else:
-                    var_hint += f"  - 系统检测到你使用了未定义的变量/函数 `{v}`。请务必在当前文件内补全定义！\n"
-
-            compressed_error = (
-                "【Infra提示】检测到未定义的函数或变量，绝对不要通过增加无关的 import 来欺骗系统！请补齐以下定义：\n"
-                + var_hint + "\n" + compressed_error
-            )
-        print(f"\n❌ 执行失败，提取到的报错日志如下:\n{'='*30}\n{compressed_error}\n{'='*30}")
+        state.error_log = compressed_error
         
-        # 熔断
         normalized_error = re.sub(r'\.py:\d+', '.py', compressed_error)
         current_error_hash = hashlib.md5(normalized_error.encode('utf-8')).hexdigest()
-        if current_error_hash == last_error_hash:
-            same_error_count += 1
-            if same_error_count >= 2:
+        
+        if current_error_hash == state.last_error_hash:
+            state.same_error_count += 1
+            if state.same_error_count >= 2:
                 print("🚨 连续两次报错完全一致，大模型已无计可施，强制中止以免浪费 Token！")
-                trace.print_report()
-                return {"status": "FAILED", "error": "连续死循环，强制熔断"}
-            compressed_error = f"你上一次的修复完全无效！请彻底推翻思路。\n报错：\n{compressed_error}"
-        last_error_hash = current_error_hash
+                state.phase = "FAILED"
+                return
+            state.error_log = f"你上一次的修复完全无效！请彻底推翻思路。\n报错：\n{compressed_error}"
+        else:
+            state.same_error_count = 0
+            
+        state.last_error_hash = current_error_hash
+        # 流转到修复阶段
+        state.phase = "FIXING"
 
-        # 🌟 核心：多文件 AST 调用链提取与切片
-        call_chains = extract_multi_file_call_chains(compressed_error)
-        sliced_files = compress_multi_files(state.files, call_chains, compressed_error)
+
+def handle_reviewing(state: AgentState, trace: Trace):
+    """代码审查员介入，决定是通过还是打回"""
+    print("✅ 测试通过！正在唤醒 Reviewer Agent 进行深度代码审查...")
+    
+    full_code_str = "\n\n".join([f"### FILE: {k}\n```python\n{v}\n```" for k, v in state.files.items()])
+    
+    reviewer_out = call_llm(
+        prompts.REVIEWER_PROMPT, 
+        f"原始需求：\n{state.requirement}\n\n当前代码：\n{full_code_str}", 
+        trace, f"Reviewer_Try{state.attempt}"
+    )
+    
+    if "---REVIEW_FAIL---" in reviewer_out:
+        print("❌ Reviewer 发现了严重漏洞，打回重写！")
+        review_error = reviewer_out.split("---REVIEW_FAIL---")[1].split("---END_REVIEW_FAIL---")[0].strip()
+        state.error_log = f"【代码审查未通过】\n{review_error}"
+        # 流转到修复阶段
+        state.phase = "FIXING"
+    else:
+        print("🎉 Reviewer 审查通过！代码达到生产级标准。")
+        state.is_success = True
+        state.phase = "SUCCESS"
+
+
+def handle_fixing(state: AgentState, trace: Trace):
+    """组装上下文、Kahn 拓扑排序、调用 Fixer 修复"""
+    print("🛠️ 正在准备修复上下文...")
+    
+    # 1. 增强报错提示
+    compressed_error = state.error_log
+    if "has no attribute" in compressed_error:
+        missing_matches = re.findall(r'Module "([^"]+)" has no attribute "([^"]+)"', compressed_error)
+        hint = "\n【系统排障提示】检测到属性缺失报错。请排查以下可能：\n"
+        hint += "1. 拼写是否一致？\n2. 是否导错了模块？该属性可能定义在其他文件中。\n3. 如果确实需要新功能，请在对应的源文件中补充定义，或使用已有的最接近类名。\n"
+        for mod, attr in missing_matches:
+            target_file = mod.replace(".", "/") + ".py"
+            if target_file in state.files:
+                try:
+                    tree = ast.parse(state.files[target_file])
+                    existing_classes = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
+                    if existing_classes:
+                        hint += f"4. 目标文件 {target_file} 中现存的类有：{', '.join(existing_classes)}。请确认是否拼写错误或应该复用。\n"
+                except: pass
+        compressed_error = hint + "\n" + compressed_error
         
-        # 计算压缩率，打印日志
-        original_chars = sum(len(v) for v in state.files.values())
-        sliced_chars = sum(len(v) for v in sliced_files.values())
-        print(f"✂️ 多文件 AST 压缩生效: 整体代码 {original_chars} -> {sliced_chars} 字符")
-        if call_chains:
-            print(f"🎯 命中报错文件: {list(call_chains.keys())}")
+    if "Undefined name" in compressed_error or "is not defined" in compressed_error or "NameError" in compressed_error:
+        missing_vars = re.findall(r"name '([^']+)' is not defined", compressed_error)
+        if not missing_vars:
+            missing_vars = re.findall(r"Undefined name `([^`]+)`", compressed_error)
+            
+        var_hint = ""
+        for v in missing_vars:
+            if v.isupper():
+                var_hint += f"  - 系统检测到你使用了未定义的常量 `{v}`。请务必在文件顶部补全其定义（例如 `{v} = 10000.0`）！\n"
+            else:
+                var_hint += f"  - 系统检测到你使用了未定义的变量/函数 `{v}`。请务必在当前文件内补全定义！\n"
 
-        # 组装发给 LLM 的局部上下文
-        file_tree_str = "\n".join([f"- {k}" for k in state.files.keys()])
-
-        # =====================================================================
-        # 🌟 核心升级：基于 Kahn 算法的真实 DAG 拓扑排序
-        # =====================================================================
-        adj_list = {f: set() for f in sliced_files.keys()}
-        in_degree = {f: 0 for f in sliced_files.keys()}
+        compressed_error = (
+            "【Infra提示】检测到未定义的函数或变量，绝对不要通过增加无关的 import 来欺骗系统！请补齐以下定义：\n"
+            + var_hint + "\n" + compressed_error
+        )
+    # 在 handle_fixing 中，准备发给 Fixer 的 compressed_error
+    if "contracts.py" in compressed_error:
+        compressed_error = (
+            "🚨🚨🚨【严重警告】当前报错涉及 `src/contracts.py`。\n"
+            "契约文件是绝对不可变的！哪怕契约有争议，也必须修改上游业务代码去适配它。\n"
+            "如果你返回了 `src/contracts.py`，系统将直接丢弃你的修改！请立刻修改调用方！\n\n"
+        ) + compressed_error
         
-        # 1. 构建依赖图 (被依赖方 -> 依赖方)
-        for f, code in sliced_files.items():
-            try:
-                tree = ast.parse(code)
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.ImportFrom) and node.module:
-                        # 将 import 的模块转换为文件路径 (如 src.models -> src/models.py)
-                        mod_path = node.module.replace(".", "/") + ".py"
+    print(f"\n❌ 提取到的报错日志如下:\n{'='*30}\n{compressed_error}\n{'='*30}")
+
+    # 2. AST 切片
+    call_chains = extract_multi_file_call_chains(compressed_error)
+    sliced_files = compress_multi_files(state.files, call_chains, compressed_error)
+    
+    original_chars = sum(len(v) for v in state.files.values())
+    sliced_chars = sum(len(v) for v in sliced_files.values())
+    print(f"✂️ 多文件 AST 压缩生效: 整体代码 {original_chars} -> {sliced_chars} 字符")
+    if call_chains:
+        print(f"🎯 命中报错文件: {list(call_chains.keys())}")
+
+    file_tree_str = "\n".join([f"- {k}" for k in state.files.keys()])
+
+    # 3. Kahn 算法拓扑排序
+    adj_list = {f: set() for f in sliced_files.keys()}
+    in_degree = {f: 0 for f in sliced_files.keys()}
+    
+    for f, code in sliced_files.items():
+        try:
+            tree = ast.parse(code)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    mod_path = node.module.replace(".", "/") + ".py"
+                    if mod_path in sliced_files:
+                        adj_list[mod_path].add(f)
+                        in_degree[f] += 1
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        mod_path = alias.name.replace(".", "/") + ".py"
                         if mod_path in sliced_files:
-                            adj_list[mod_path].add(f)  # mod_path 被 f 依赖
-                            in_degree[f] += 1          # f 的入度 +1
-                    elif isinstance(node, ast.Import):
-                        for alias in node.names:
-                            mod_path = alias.name.replace(".", "/") + ".py"
-                            if mod_path in sliced_files:
-                                adj_list[mod_path].add(f)
-                                in_degree[f] += 1
-            except SyntaxError:
-                pass
+                            adj_list[mod_path].add(f)
+                            in_degree[f] += 1
+        except SyntaxError:
+            pass
 
-        # 2. 初始化队列（入度为 0 的节点）
-        queue = [f for f in sliced_files.keys() if in_degree[f] == 0]
-        queue.sort() # 仅在初始时排序一次，保证起始节点顺序稳定
-        sorted_files = []
+    queue = [f for f in sliced_files.keys() if in_degree[f] == 0]
+    queue.sort()
+    sorted_files = []
 
-        # 3. Kahn 算法遍历
-        while queue:
-            curr = queue.pop(0)
-            sorted_files.append(curr)
-            
-            # 对当前节点的下游节点，收集本轮新入度为 0 的节点
-            newly_added = []
-            for dependent_file in adj_list[curr]:
-                in_degree[dependent_file] -= 1
-                if in_degree[dependent_file] == 0:
-                    newly_added.append(dependent_file)
-            
-            # 对新加入的平级节点按字母序排列后，追加到队尾
-            newly_added.sort()
-            queue.extend(newly_added)
+    while queue:
+        curr = queue.pop(0)
+        sorted_files.append(curr)
+        newly_added = []
+        for dependent_file in adj_list[curr]:
+            in_degree[dependent_file] -= 1
+            if in_degree[dependent_file] == 0:
+                newly_added.append(dependent_file)
+        newly_added.sort()
+        queue.extend(newly_added)
 
-        # 4. 循环依赖兜底
-        if len(sorted_files) < len(sliced_files):
-            remaining = set(sliced_files.keys()) - set(sorted_files)
-            sorted_files.extend(sorted(list(remaining)))
-            
-        print(f"📊 拓扑排序完成，修复顺序: {sorted_files}")
-        # 5. 按照拓扑顺序组装 Prompt
-        sliced_files_str = ""
-        for k in sorted_files:
-            sliced_files_str += f"### FILE: {k}\n```python\n{sliced_files[k]}\n```\n\n"
-
-        # Fixer Coder
-        print("🛠️ 唤醒 Fixer 修复主逻辑...")
-        fix_code_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n当前需要修复的相关代码（已通过 Kahn 算法按 **底层被依赖方 -> 上层依赖方** 的真实拓扑顺序严格排序）：\n{sliced_files_str}\n【Infra 修复死命令 - 拓扑自洽】1. **自上而下修复**：请先确认最底层契约（如 contracts.py, base.py）的参数和类型是完全正确且符合需求的，然后再去修复上层的调用方。2. **一次性输出**：如果你修改了底层契约的签名，请务必一次性返回所有需要同步修改的调用方文件。3. **禁止震荡**：绝对禁止在底层和上层之间来回修改类型。一旦你在底层定死了类型，上层必须无条件服从。4. **【属性缺失特判】**：如果系统提示了 'has no attribute' 报错，并已拉取了源文件，请立即在源文件中补充定义，绝对不要通过删除导入来逃避。"
-        fixed_code_out = call_llm(prompts.FIXER_CODER_PROMPT, fix_code_prompt, trace, f"Fixer_Code_Try{attempt}")
-        fixed_files = parse_multi_files(fixed_code_out)
+    if len(sorted_files) < len(sliced_files):
+        remaining = set(sliced_files.keys()) - set(sorted_files)
+        sorted_files.extend(sorted(list(remaining)))
         
-        # 🌟 核心防护：Coder 只能修改 src/ 目录下的文件
-        if fixed_files:
-            coder_patch = {k: v for k, v in fixed_files.items() if k.startswith("src/")}
-            state.files = stitch_multi_files(state.files, coder_patch)
+    print(f"📊 拓扑排序完成，修复顺序: {sorted_files}")
+    
+    sliced_files_str = ""
+    for k in sorted_files:
+        sliced_files_str += f"### FILE: {k}\n```python\n{sliced_files[k]}\n```\n\n"
 
-        # Fixer Tester
-        print("🛠️ 唤醒 Fixer 修复测试用例...")
-        fix_test_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n当前需要修复的相关代码（已按拓扑顺序严格排序）：\n{sliced_files_str}\n【Infra 修复死命令 - 拓扑自洽】请仔细核对上述已修正的底层契约和实现，同步修改测试用例，确保测试断言和参数类型与底层实现绝对一致。返回需要修改的测试文件。"
-        fixed_test_out = call_llm(prompts.FIXER_TESTER_PROMPT, fix_test_prompt, trace, f"Fixer_Test_Try{attempt}")
-        fixed_test_files = parse_multi_files(fixed_test_out)
-        
-        # 🌟 核心防护：Tester 只能修改 tests/ 目录下的文件
-        if fixed_test_files:
-            tester_patch = {k: v for k, v in fixed_test_files.items() if k.startswith("tests/")}
-            state.files = stitch_multi_files(state.files, tester_patch)
+    # 4. 唤醒 Fixer Coder 修复主逻辑
+    print("🛠️ 唤醒 Fixer 修复主逻辑...")
+    fix_code_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n当前需要修复的相关代码（已按拓扑顺序严格排序）：\n{sliced_files_str}\n【Infra 修复死命令 - 拓扑自洽】1. **自上而下修复**。2. **一次性输出所有需要同步修改的调用方文件**。3. **禁止震荡**。4. **【属性缺失特判】**：遇到 'has no attribute' 且已提供源文件时，立即补充定义，不准逃避。"
+    fixed_code_out = call_llm(prompts.FIXER_CODER_PROMPT, fix_code_prompt, trace, f"Fixer_Code_Try{state.attempt}")
+    fixed_files = parse_multi_files(fixed_code_out)
+    
+    if fixed_files:
+        # 🌟 核心防护：Coder 只能修改 src/ 目录下的文件，且绝对不能修改 contracts.py
+        coder_patch = {}
+        for k, v in fixed_files.items():
+            if k.startswith("src/"):
+                if "contracts.py" in k:
+                    print(f"🚫 拦截违规操作：大模型试图修改契约文件 {k}，已被 Infra 层强制丢弃！")
+                    continue # 直接抛弃这个文件的修改
+                coder_patch[k] = v
+        state.files = stitch_multi_files(state.files, coder_patch)
 
-    print("🚨 达到最大重试次数，任务失败。")
+    # 5. 唤醒 Fixer Tester 修复测试
+    print("🛠️ 唤醒 Fixer 修复测试用例...")
+    fix_test_prompt = f"报错信息：\n{compressed_error}\n\n当前项目文件树：{file_tree_str}\n\n当前需要修复的相关代码（已按拓扑顺序严格排序）：\n{sliced_files_str}\n【Infra 修复死命令 - 拓扑自洽】请仔细核对上述已修正的底层契约和实现，同步修改测试用例。"
+    fixed_test_out = call_llm(prompts.FIXER_TESTER_PROMPT, fix_test_prompt, trace, f"Fixer_Test_Try{state.attempt}")
+    fixed_test_files = parse_multi_files(fixed_test_out)
+    
+    if fixed_test_files:
+        tester_patch = {k: v for k, v in fixed_test_files.items() if k.startswith("tests/")}
+        state.files = stitch_multi_files(state.files, tester_patch)
+
+    # 6. 更新重试次数并决定下一步去向
+    state.attempt += 1
+    if state.attempt > state.max_attempts:
+        print("🚨 达到最大重试次数，任务失败。")
+        state.phase = "FAILED"
+    else:
+        state.phase = "EVALUATING"
+
+@app.task(bind=True, max_retries=0)
+def run_agent_task(self, requirement: str):
+    trace = Trace(task_id=self.request.id)
+    state = AgentState(requirement)
+    print(f"\n[Worker] 开始处理任务: {trace.task_id}")
+    
+    # 🌟 状态机驱动主循环
+    while state.phase not in ["SUCCESS", "FAILED"]:
+        if state.phase == "PLANNING":
+            handle_planning(state, trace)
+        elif state.phase == "EVALUATING":
+            handle_evaluating(state, trace)
+        elif state.phase == "REVIEWING":
+            handle_reviewing(state, trace)
+        elif state.phase == "FIXING":
+            handle_fixing(state, trace)
+        else:
+            print(f"⚠️ 未知状态: {state.phase}")
+            state.phase = "FAILED"
+
+    # 状态机结束，打印报表并返回
     trace.print_report()
-    return {"status": "FAILED", "error": "达到最大重试次数"}
+    if state.is_success:
+        return {"status": "SUCCESS", "files": state.files}
+    else:
+        return {"status": "FAILED", "error": f"在状态 {state.phase} 时任务失败或熔断"}
