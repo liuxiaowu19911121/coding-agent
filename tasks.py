@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 
 import asyncio
 import json
+import redis
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -19,18 +20,23 @@ from ast_compressor import extract_multi_file_call_chains, compress_multi_files,
 
 load_dotenv()
 app = Celery('agent_tasks', broker='redis://localhost:6379/0', backend='redis://localhost:6379/0')
-app.conf.update(worker_concurrency=2, worker_prefetch_multiplier=1)
+app.conf.update(worker_concurrency=2,
+                worker_prefetch_multiplier=1,
+                task_acks_late=True,              # 🌟 任务执行完才发 ack
+                worker_reject_on_worker_lost=True # 🌟 Worker 异常退出时，任务重回队列
+)
+app.conf.broker_transport_options = {
+    'visibility_timeout': 120,  # 2分钟失联判定
+    'on_message_resume': True,  # 开启自动续期（Celery 5.x+）
+}
 client = OpenAI(api_key=os.getenv("DEEPSEEK_API_KEY"), base_url="https://api.deepseek.com/v1")
 
-# tasks.py
 class AgentState:
     def __init__(self, requirement: str):
         self.requirement = requirement
         self.plan = ""
         self.files = {}
         self.requirements = []
-        
-        # 🌟 状态机核心属性
         self.phase = "PLANNING"
         self.attempt = 1
         self.max_attempts = 5
@@ -38,6 +44,38 @@ class AgentState:
         self.last_error_hash = None
         self.same_error_count = 0
         self.is_success = False
+
+    def to_dict(self):
+        """序列化为字典，以便存入 Redis"""
+        return {
+            "requirement": self.requirement,
+            "plan": self.plan,
+            "files": self.files,
+            "requirements": self.requirements,
+            "phase": self.phase,
+            "attempt": self.attempt,
+            "max_attempts": self.max_attempts,
+            "error_log": self.error_log,
+            "last_error_hash": self.last_error_hash,
+            "same_error_count": self.same_error_count,
+            "is_success": self.is_success
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict):
+        """从 Redis 的字典反序列化为实例"""
+        state = cls(data["requirement"])
+        state.plan = data.get("plan", "")
+        state.files = data.get("files", {})
+        state.requirements = data.get("requirements", [])
+        state.phase = data.get("phase", "PLANNING")
+        state.attempt = data.get("attempt", 1)
+        state.max_attempts = data.get("max_attempts", 5)
+        state.error_log = data.get("error_log", "")
+        state.last_error_hash = data.get("last_error_hash")
+        state.same_error_count = data.get("same_error_count", 0)
+        state.is_success = data.get("is_success", False)
+        return state
 
 def parse_multi_files(text: str) -> dict:
     files = {}
@@ -365,14 +403,32 @@ def handle_fixing(state: AgentState, trace: Trace):
     else:
         state.phase = "EVALUATING"
 
-@app.task(bind=True, max_retries=0)
+redis_client = redis.Redis(host='localhost', port=6379, db=1, decode_responses=True)
+
+@app.task(bind=True, max_retries=3)
 def run_agent_task(self, requirement: str):
     trace = Trace(task_id=self.request.id)
-    state = AgentState(requirement)
-    print(f"\n[Worker] 开始处理任务: {trace.task_id}")
+    task_id = self.request.id
     
+    # 🌟 核心：尝试从 Redis 恢复断点
+    redis_key = f"agent_state:{task_id}"
+    cached_state = redis_client.get(redis_key)
+    
+    if cached_state:
+        print(f"\n♻️ [Worker] 发现历史断点记录，正在恢复任务状态...")
+        state = AgentState.from_dict(json.loads(cached_state))
+        # 如果恢复的 phase 是 SUCCESS/FAILED，说明之前已经跑完了，直接返回
+        if state.phase in ["SUCCESS", "FAILED"]:
+            return {"status": state.phase, "files": state.files}
+    else:
+        print(f"\n[Worker] 开始处理任务: {task_id}")
+        state = AgentState(requirement)
+
     # 🌟 状态机驱动主循环
     while state.phase not in ["SUCCESS", "FAILED"]:
+        # 每次进入新状态前，先将当前状态落盘
+        redis_client.set(redis_key, json.dumps(state.to_dict(), ensure_ascii=False))
+
         if state.phase == "PLANNING":
             handle_planning(state, trace)
         elif state.phase == "EVALUATING":
@@ -385,9 +441,12 @@ def run_agent_task(self, requirement: str):
             print(f"⚠️ 未知状态: {state.phase}")
             state.phase = "FAILED"
 
-    # 状态机结束，打印报表并返回
-    trace.print_report()
-    if state.is_success:
+    # 🌟 任务结束，清理 Redis 缓存（如果是成功的话）
+    if state.phase == "SUCCESS":
+        redis_client.delete(redis_key)
+        trace.print_report()
         return {"status": "SUCCESS", "files": state.files}
     else:
+        # 失败的话，可以选择保留或删除。这里建议保留，方便人工排查
+        trace.print_report()
         return {"status": "FAILED", "error": f"在状态 {state.phase} 时任务失败或熔断"}
