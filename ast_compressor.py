@@ -11,6 +11,22 @@ def clean_llm_markdown(code_str: str) -> str:
     code_str = re.sub(r'\n```$', '', code_str)
     return code_str.strip()
 
+def is_import_allowed(from_file: str, to_file: str) -> bool:
+    """
+    🌟 分层架构合法性校验：
+    判断 from_file 是否可以 import to_file。
+    """
+    # 1. 生产代码禁止 import 测试代码
+    if from_file.startswith("src/") and to_file.startswith("tests/"):
+        return False
+    # 2. 测试文件之间禁止互相 import
+    if from_file.startswith("tests/") and to_file.startswith("tests/"):
+        return False
+    # 3. 契约层只能 import 标准库
+    if "contracts.py" in from_file and to_file.startswith(("src/", "tests/")):
+        return False
+    return True
+
 def extract_multi_file_call_chains(error_log: str) -> dict[str, list[int]]:
     """从报错日志中提取多文件调用链，自动过滤系统库和第三方库"""
     lines = error_log.split('\n')
@@ -41,6 +57,24 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
     多文件 AST 切片：保留报错涉及的文件，并自动追溯其依赖的上游/下游文件。
     """
     if "ImportError" in error_log or "ModuleNotFoundError" in error_log:
+        # 🌟 修复：从 ImportError 的 Traceback 中提取涉及的文件
+        import re as _re
+        involved_files = _re.findall(r'(src/[\w/]+\.py|tests/[\w/]+\.py)', error_log)
+        involved_files = list(set(involved_files))
+        
+        # 如果提取到涉及文件，只切片这些文件 + 其直接依赖
+        if involved_files:
+            compressed = {}
+            repo_map = RepoMapper(files)
+            for f in involved_files:
+                if f in files:
+                    compressed[f] = files[f]
+            if compressed:
+                print(f"✂️ ImportError 精准切片：{list(compressed.keys())}")
+                return compressed
+        
+        # 如果提取不到，才降级全量
+        print(f"⚠️ ImportError 无法定位文件，降级全量下发")
         return files
         
     repo_map = RepoMapper(files)
@@ -115,7 +149,9 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
 
     if not compressed_files:
         print("⚠️ AST 切片未命中任何代码，降级为全量下发。")
-        return files
+        # 🌟 核心修复：过滤掉 __init__.py，防止污染上下文和拓扑排序
+        filtered_files = {k: v for k, v in files.items() if not k.endswith("__init__.py")}
+        return filtered_files
     
     # ================= 🌟 新增：属性缺失溯源（精准提取 + 骨架降级） =================
     if "has no attribute" in error_log:
@@ -207,6 +243,8 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
                 compressed_files[add_file] = raw_dep_code
                 print(f"🔗 符号溯源(降级全量)生效，自动补充依赖: {add_file}")
 
+    # 在 compress_multi_files 最后返回前，统一过滤 __init__.py
+    compressed_files = {k: v for k, v in compressed_files.items() if not k.endswith("__init__.py")}
     return compressed_files
 
 def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, str]) -> dict[str, str]:
@@ -266,9 +304,15 @@ def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, st
                         imported_symbols.add(alias.asname or alias.name)
 
         undefined_symbols = set()
+
+        # 🌟 核心修复：contracts.py 严禁智能导包（防止循环依赖）
+        is_contracts_file = "contracts.py" in filepath
         
         # 🌟 扫描未定义符号（包含直接变量调用和复杂的属性链调用）
         for child in ast.walk(fixed_tree):
+            if is_contracts_file:
+                # 契约文件只允许标准库导入，禁止任何项目内导入
+                break
             # 检查直接使用变量，如 process()
             if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
                 sym_name = child.id
@@ -316,6 +360,10 @@ def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, st
 
         # 🌟 生成并注入缺失的 import
         for sym_name, sym_file in undefined_symbols:
+            if not is_import_allowed(filepath, sym_file):
+                print(f"🚫 拦截违规导入：{filepath} 试图导入 {sym_file}，违反分层架构约束！")
+                continue
+
             module_path = sym_file.replace("/", ".").replace(".py", "")
             
             # 如果是完整的模块路径缺失，用 import xxx；如果是具体的函数名，用 from xxx import yyy
@@ -362,6 +410,18 @@ def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, st
 
         # 如果发生了替换，或者有新导入的包，则更新原文件
         if replaced_count > 0 or new_imports:
+            # 🌟 核心修复：全局 import 去重
+            seen_imports = set()
+            unique_final_body = []
+            for node in final_body:
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    import_str = ast.unparse(node).strip()
+                    if import_str in seen_imports:
+                        continue
+                    seen_imports.add(import_str)
+                unique_final_body.append(node)
+            final_body = unique_final_body
+
             new_module = ast.Module(body=final_body, type_ignores=[])
             try:
                 stitched_files[filepath] = ast.unparse(new_module)

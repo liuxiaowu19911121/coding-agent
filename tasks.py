@@ -104,10 +104,15 @@ def extract_error_trace(error_log: str, max_chars: int = 3000) -> str:
     for i, line in enumerate(lines):
         if (line.strip().startswith("E ") or "Traceback (most recent call last)" in line or re.search(r'(Error|Exception|Failed):', line) or re.search(r'\.py:\d+', line) or re.search(r'^[a-zA-Z]\d{3}', line.strip()) or re.search(r'error:', line, re.IGNORECASE)):
             start_idx = max(0, i - 2)
-            if start_idx > last_extracted_idx: critical_lines.extend(lines[start_idx:i+1])
-            elif start_idx == last_extracted_idx: critical_lines.extend(lines[start_idx + 1:i+1])
-            else: critical_lines.append(line)
-            last_extracted_idx = i
+            end_idx = min(len(lines), i + 2) # i+2 意味着切片会包含到 i+1
+
+            # 统一计算起始点，处理重叠
+            actual_start = max(start_idx, last_extracted_idx + 1)
+
+            # 直接切片，包含到了 i+1 行（即下一行）
+            if actual_start < end_idx:
+                critical_lines.extend(lines[actual_start:end_idx])
+                last_extracted_idx = end_idx - 1
     if not critical_lines:
         fallback_lines = [line for line in lines if re.search(r'(error|failed|exception|fatal)', line, re.IGNORECASE)]
         if fallback_lines: critical_lines = fallback_lines[-10:]
@@ -283,6 +288,7 @@ def handle_fixing(state: AgentState, trace: Trace):
                 except: pass
         compressed_error = hint + "\n" + compressed_error
         
+    # 未定义报错增强
     if "Undefined name" in compressed_error or "is not defined" in compressed_error or "NameError" in compressed_error:
         missing_vars = re.findall(r"name '([^']+)' is not defined", compressed_error)
         if not missing_vars:
@@ -290,21 +296,46 @@ def handle_fixing(state: AgentState, trace: Trace):
             
         var_hint = ""
         for v in missing_vars:
-            if v.isupper():
-                var_hint += f"  - 系统检测到你使用了未定义的常量 `{v}`。请务必在文件顶部补全其定义（例如 `{v} = 10000.0`）！\n"
-            else:
-                var_hint += f"  - 系统检测到你使用了未定义的变量/函数 `{v}`。请务必在当前文件内补全定义！\n"
-
-        compressed_error = (
-            "【Infra提示】检测到未定义的函数或变量，绝对不要通过增加无关的 import 来欺骗系统！请补齐以下定义：\n"
-            + var_hint + "\n" + compressed_error
-        )
+            # 🌟 强制识别缺失的类
+            if v[0].isupper() or v.startswith("_"):
+                var_hint += (
+                    f"  - 【严重警告 - 缺失类定义】系统检测到你使用了未定义的类/类型 `{v}`。\n"
+                    f"    **必须立即在当前修复的文件底部（或顶部）写出这个类的完整定义！**\n"
+                    f"    例如：\n"
+                    f"    class {v}:\n"
+                    f"        def __init__(self, *args, **kwargs):\n"
+                    f"            pass\n"
+                    f"        def parse(self, line: str) -> dict:\n"
+                    f"            # 补充你的逻辑\n"
+                    f"            pass\n"
+                    f"    绝对禁止只写 `import {v}`，因为它是你自己发明的适配器，别的文件根本没有！\n\n"
+                )
+            # ...
     # 在 handle_fixing 中，准备发给 Fixer 的 compressed_error
     if "contracts.py" in compressed_error:
         compressed_error = (
             "🚨🚨🚨【严重警告】当前报错涉及 `src/contracts.py`。\n"
             "契约文件是绝对不可变的！哪怕契约有争议，也必须修改上游业务代码去适配它。\n"
             "如果你返回了 `src/contracts.py`，系统将直接丢弃你的修改！请立刻修改调用方！\n\n"
+        ) + compressed_error
+    if "[literal-required]" in compressed_error or "TypedDict key must be a string literal" in compressed_error:
+        compressed_error = (
+            "【Infra修复模板 - TypedDict动态索引】\n"
+            "由于 Mypy 禁止动态 Key 使用 TypedDict，请**严格按以下代码模式重写你的函数**：\n"
+            "```python\n"
+            "from typing import cast\n"
+            "\n"
+            "def your_function(...) -> AggregatedLogs:\n"
+            "    # Step 1: 用普通 dict 做中间变量\n"
+            "    result_dict: dict[str, dict[str, int]] = {}\n"
+            "    for line in logs:\n"
+            "        module, level = parse(line)\n"
+            "        result_dict.setdefault(module, {})\n"
+            "        result_dict[module][level] = result_dict[module].get(level, 0) + 1\n"
+            "    # Step 2: 在 return 时 cast 回契约类型\n"
+            "    return cast(AggregatedLogs, result_dict)\n"
+            "```\n"
+            "**核心要求**：所有对结果字典的赋值操作，都必须在 `result_dict` 上完成，绝对禁止直接对 `AggregatedLogs` 类型的变量做动态 Key 赋值！\n\n"
         ) + compressed_error
         
     print(f"\n❌ 提取到的报错日志如下:\n{'='*30}\n{compressed_error}\n{'='*30}")
@@ -375,13 +406,32 @@ def handle_fixing(state: AgentState, trace: Trace):
     fixed_files = parse_multi_files(fixed_code_out)
     
     if fixed_files:
-        # 🌟 核心防护：Coder 只能修改 src/ 目录下的文件，且绝对不能修改 contracts.py
+        # 1. 判断是否是"契约自身的错误"（允许修改 contracts.py）
+        contract_self_errors = ["empty-body", "Missing return statement", "syntax", "unused-ignore", "annotation-unchecked"]
+        # 2. 判断是否是"契约被违反的错误"（禁止修改 contracts.py）
+        contract_violation_errors = ["incompatible type", "has no attribute", "argument", "no overloads"]
+        
+        is_contract_self_error = any(e in compressed_error for e in contract_self_errors)
+        is_contract_violation = any(e in compressed_error for e in contract_violation_errors)
+        
+        # 只有 "错误在 contracts.py 里" AND "是契约自身错误" AND "不是契约被违反" 时，才允许修改
+        allow_modify_contracts = (
+            re.search(r'contracts\.py:\d+: error:', compressed_error) is not None 
+            and is_contract_self_error 
+            and not is_contract_violation
+        )
+        
         coder_patch = {}
         for k, v in fixed_files.items():
             if k.startswith("src/"):
                 if "contracts.py" in k:
-                    print(f"🚫 拦截违规操作：大模型试图修改契约文件 {k}，已被 Infra 层强制丢弃！")
-                    continue # 直接抛弃这个文件的修改
+                    # 🌟 内容比对：如果返回的内容和原内容一样，说明是"原样返回"，直接跳过，不报错
+                    if state.files.get(k, "").strip() == v.strip():
+                        continue
+                    # 内容真的改了，才判断是否允许放行
+                    if not allow_modify_contracts:
+                        print(f"🚫 拦截违规操作：大模型试图修改契约文件 {k}，已被 Infra 层强制丢弃！")
+                        continue
                 coder_patch[k] = v
         state.files = stitch_multi_files(state.files, coder_patch)
 
