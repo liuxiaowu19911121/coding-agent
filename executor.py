@@ -204,7 +204,11 @@ def run_test(
             ruff_config = (
                 'line-length = 120\n'
                 '[lint]\n'
-                'ignore = ["E501", "UP035", "UP006", "I001", "W293", "E722", "SIM117", "TRY004"]\n'
+                # UP035/UP006/UP007/UP045 是 pyupgrade 系列：允许 LLM 用 typing.Union / Optional / List / Dict 风格
+                'ignore = ['
+                '"E501", "UP035", "UP006", "UP007", "UP045", '
+                '"I001", "W293", "E722", "SIM117", "TRY004"'
+                ']\n'
             )
             config_stream = io.BytesIO()
             with tarfile.open(fileobj=config_stream, mode='w') as tar:

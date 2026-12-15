@@ -16,6 +16,9 @@ def is_import_allowed(from_file: str, to_file: str) -> bool:
     🌟 分层架构合法性校验：
     判断 from_file 是否可以 import to_file。
     """
+    # 🌟 0. 自引用豁免（文件 import 自己，通常出现在测试文件或 REPL 场景，不违反分层）
+    if from_file == to_file:
+        return True
     # 1. 生产代码禁止 import 测试代码
     if from_file.startswith("src/") and to_file.startswith("tests/"):
         return False
@@ -397,19 +400,32 @@ def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, st
             if ast.unparse(imp).strip() not in [ast.unparse(n).strip() for n in final_body]:
                 final_body.append(imp)
                 
-        # 3. 遍历原树替换节点
+        # 3. 遍历原树替换节点 + 收集原有顶层名字
         replaced_count = 0
+        original_top_names = set()
         for node in original_tree.body:
             if isinstance(node, ast.ImportFrom) and node.module == "__future__":
                 continue
+            if hasattr(node, 'name'):
+                original_top_names.add(node.name)
             if hasattr(node, 'name') and node.name in fixed_nodes:
                 final_body.append(fixed_nodes[node.name])
                 replaced_count += 1
             else:
                 final_body.append(node)
 
-        # 如果发生了替换，或者有新导入的包，则更新原文件
-        if replaced_count > 0 or new_imports:
+        # 🌟 4. 追加 fixed_tree 中新增的顶层函数/类（存量迭代的核心场景）
+        # 按 fixed_tree.body 的原始顺序追加，保持 Fixer 的意图顺序
+        added_count = 0
+        for node in fixed_tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name not in original_top_names:
+                    final_body.append(fixed_nodes[node.name])
+                    added_count += 1
+                    print(f"🪄 新增节点保留：{filepath} += {node.name}")
+
+        # 5. 如果发生了替换/新增/新导入，则更新原文件
+        if replaced_count > 0 or added_count > 0 or new_imports:
             # 🌟 核心修复：全局 import 去重
             seen_imports = set()
             unique_final_body = []
