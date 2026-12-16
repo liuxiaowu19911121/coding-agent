@@ -14,6 +14,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from mcp import Client
 import ast
+import difflib
 import prompts
 from tracer import Trace, Span
 from ast_compressor import extract_multi_file_call_chains, compress_multi_files, stitch_multi_files
@@ -72,6 +73,7 @@ class AgentState:
         self.workspace_dir = workspace_dir
         self.plan = ""
         self.files: dict[str, str] = {}
+        self.original_files: dict[str, str] = {}   # 🌟 新增：base 快照（diff 基准）
         self.context_files: list[str] = []
         self.target_files: list[str] = []
         self.changed_files: set[str] = set()
@@ -92,6 +94,7 @@ class AgentState:
             "workspace_dir": self.workspace_dir,
             "plan": self.plan,
             "files": self.files,
+            "original_files": self.original_files,   # 🌟 新增
             "context_files": self.context_files,
             "target_files": self.target_files,
             "changed_files": list(self.changed_files),
@@ -115,6 +118,7 @@ class AgentState:
         )
         state.plan = data.get("plan", "")
         state.files = data.get("files", {})
+        state.original_files = data.get("original_files", {})   # 🌟 新增
         state.context_files = data.get("context_files", [])
         state.target_files = data.get("target_files", [])
         state.changed_files = set(data.get("changed_files", []))
@@ -252,7 +256,7 @@ def call_llm(system_prompt, user_content, trace, span_name):
             {"role": "user", "content": user_content},
         ]
         response = client.chat.completions.create(
-            model="deepseek-coder",
+            model="deepseek-flash",
             messages=messages,
             temperature=0.1,
             max_tokens=4096,
@@ -322,6 +326,59 @@ def _list_test_files(files: dict[str, str]) -> str:
         if k.startswith("tests/") and k.endswith(".py") and not k.endswith("__init__.py")
     ]
     return "\n".join(f"- {t}" for t in tests)
+
+
+# ================= 🌟 新增：Reviewer 的 diff 生成 =================
+
+def _generate_unified_diff(
+    filepath: str,
+    old_content: str | None,
+    new_content: str,
+) -> str:
+    """生成单个文件的 unified diff。old_content=None 表示新增文件。"""
+    old_lines = (old_content or "").splitlines(keepends=True)
+    new_lines = new_content.splitlines(keepends=True)
+
+    if old_content is None:
+        header = f"--- /dev/null (新增文件)\n+++ b/{filepath}\n"
+    else:
+        header = f"--- a/{filepath}\n+++ b/{filepath}\n"
+
+    # 用空 fromfile/tofile，自己构造 header（才能正确处理新文件的 /dev/null）
+    diff_lines = list(difflib.unified_diff(
+        old_lines, new_lines,
+        fromfile="", tofile="",
+        n=3,
+    ))
+    body = "".join(diff_lines[2:]) if len(diff_lines) >= 2 else ""
+    if not body:
+        return ""  # 内容无变化（不会发生，但兜底）
+    return header + body
+
+
+def _build_review_diff(state: AgentState, max_per_file: int = 5000) -> tuple[str, list[str]]:
+    """
+    构造所有 changed_files 的 unified diff。
+    返回 (diff_str, truncated_files_list)。
+    """
+    diff_parts: list[str] = []
+    truncated: list[str] = []
+
+    for f in sorted(state.changed_files):
+        if f not in state.files:
+            continue
+        old = state.original_files.get(f)   # None 表示新文件
+        new = state.files[f]
+        d = _generate_unified_diff(f, old, new)
+        if not d:
+            continue
+        if len(d) > max_per_file:
+            orig_len = len(d)
+            d = d[:max_per_file] + f"\n... (diff 截断，原长 {orig_len} 字符)\n"
+            truncated.append(f)
+        diff_parts.append(d)
+
+    return "\n".join(diff_parts), truncated
 
 
 # ================= MCP 异步执行器 =================
@@ -678,23 +735,66 @@ def handle_evaluating(state: AgentState, trace: Trace):
 
 # ================= REVIEWING =================
 def handle_reviewing(state: AgentState, trace: Trace):
-    print("测试通过！正在唤醒 Reviewer Agent 进行深度代码审查...")
+    print("✅ 测试通过！正在唤醒 Reviewer Agent 进行深度代码审查...")
 
-    if state.mode == "existing":
-        review_files = {k: state.files[k] for k in state.changed_files if k in state.files}
+    if state.mode == "existing" and state.original_files:
+        # ── 存量模式 + 有 base 快照：走 diff 模式 ──────────────
+        diff_str, truncated = _build_review_diff(state)
+        if truncated:
+            print(f"⚠️ diff 超过长度限制被截断: {truncated}")
+        print(f"📏 Reviewer 输入 diff 长度: {len(diff_str)} 字符")
+
+        # 变更文件完整代码（参考上下文）
+        review_files = {
+            k: state.files[k]
+            for k in state.changed_files
+            if k in state.files
+        }
+        full_code_str = _files_to_str(review_files)
+
+        reviewer_input = (
+            f"【增量需求】\n{state.requirement}\n\n"
+            f"【本次变更 diff（重点审查）】\n{diff_str}\n\n"
+            f"【变更文件完整代码（仅供参考上下文）】\n{full_code_str}\n\n"
+            f"【审查指令】只审查 diff 中的新增(+)行；"
+            f"不要对未出现在 diff 中的老代码提意见。"
+        )
+        reviewer_out = call_llm(
+            prompts.REVIEWER_PROMPT_EXISTING,
+            reviewer_input,
+            trace,
+            f"Reviewer_Existing_Try{state.attempt}",
+        )
+
+    elif state.mode == "existing":
+        # ── 存量模式但 original_files 为空（旧版本 Redis 恢复）→ 降级 ──
+        print("⚠️ original_files 为空（可能是旧版本 Redis 状态），降级为完整代码审查")
+        review_files = {
+            k: state.files[k]
+            for k in state.changed_files
+            if k in state.files
+        }
+        full_code_str = _files_to_str(review_files)
+        reviewer_out = call_llm(
+            prompts.REVIEWER_PROMPT,
+            f"原始需求：\n{state.requirement}\n\n当前代码：\n{full_code_str}",
+            trace,
+            f"Reviewer_Try{state.attempt}",
+        )
+
     else:
-        review_files = state.files
+        # ── 绿地模式：保持原样 ─────────────────────
+        full_code_str = _files_to_str(state.files)
+        reviewer_out = call_llm(
+            prompts.REVIEWER_PROMPT,
+            f"原始需求：\n{state.requirement}\n\n当前代码：\n{full_code_str}",
+            trace,
+            f"Reviewer_Try{state.attempt}",
+        )
 
-    full_code_str = _files_to_str(review_files)
-    reviewer_out = call_llm(
-        prompts.REVIEWER_PROMPT,
-        f"原始需求：\n{state.requirement}\n\n当前代码：\n{full_code_str}",
-        trace,
-        f"Reviewer_Try{state.attempt}",
-    )
-
+    # 后续 FAIL/PASS 判定逻辑保持原样
     if "---REVIEW_FAIL---" in reviewer_out:
-        print("Reviewer 发现了严重漏洞，打回重写！")
+        print("❌ Reviewer 发现了严重漏洞，打回重写！")
         review_error = (
             reviewer_out.split("---REVIEW_FAIL---")[1]
             .split("---END_REVIEW_FAIL---")[0]
@@ -703,7 +803,7 @@ def handle_reviewing(state: AgentState, trace: Trace):
         state.error_log = f"【代码审查未通过】\n{review_error}"
         state.phase = "FIXING"
     else:
-        print("Reviewer 审查通过！代码达到生产级标准。")
+        print("🎉 Reviewer 审查通过！代码达到生产级标准。")
         state.is_success = True
         state.phase = "SUCCESS"
 
@@ -914,7 +1014,8 @@ def run_agent_task(self, requirement: str, project_id: str | None = None):
                     print(f"base 目录为空: {project_id}/base")
                     return {"status": "FAILED", "error": f"base 目录 {project_id}/base 为空或不存在"}
                 state.files = base_files
-                print(f"已从 base 加载 {len(base_files)} 个文件")
+                state.original_files = dict(base_files)   # 🌟 新增：保存 base 快照（diff 基准）
+                print(f"📚 已从 base 加载 {len(base_files)} 个文件（已保存 base 快照）")
             except RuntimeError as e:
                 print(f"{e}")
                 return {"status": "FAILED", "error": str(e)}
