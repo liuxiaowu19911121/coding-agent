@@ -466,6 +466,128 @@ def _detect_fixer_hallucination(
 
     return suspicious
 
+# ================= 🌟 新增：存量项目依赖识别（Step 6c） =================
+
+IMPORT_NAME_TO_PYPI = {
+    "PIL": "Pillow",
+    "cv2": "opencv-python",
+    "sklearn": "scikit-learn",
+    "yaml": "PyYAML",
+    "bs4": "beautifulsoup4",
+    "dateutil": "python-dateutil",
+    "jwt": "PyJWT",
+    "Crypto": "pycryptodome",
+    "dotenv": "python-dotenv",
+    "OpenSSL": "pyOpenSSL",
+    "attr": "attrs",
+    "pkg_resources": "setuptools",
+}
+
+
+def _extract_pkg_name_from_req(req_line: str) -> str | None:
+    """
+    从 requirements.txt / pyproject 的依赖项提取纯包名。
+    处理：注释、pip 选项、环境标记(;)、extras([])、版本约束(<>=!~)。
+    """
+    line = req_line.strip()
+    if not line or line.startswith("#"):
+        return None
+    if line.startswith("-"):
+        return None  # -r, -e, --index-url 等 pip 选项
+    line = line.split(";")[0].strip()          # 去掉 ; python_version >= ...
+    line = re.split(r'\[', line)[0].strip()    # 去掉 [extra]（如 requests[security]）
+    name = re.split(r'[<>=!~]', line)[0].strip()
+    return name or None
+
+
+def _detect_base_dependencies(base_files: dict[str, str], project_id: str) -> list[str]:
+    """
+    识别存量项目的第三方依赖。
+    优先级：requirements.txt → pyproject.toml → AST 扫描。
+    返回包名列表（已去版本约束）。
+    """
+    import sys
+
+    base_dir = os.path.join(HOST_WORKSPACES_ROOT, project_id, "base")
+    has_tests = any(k.startswith("tests/") and k.endswith(".py") for k in base_files)
+
+    def _finalize(reqs: list[str]) -> list[str]:
+        """兜底：项目有 tests/ 但依赖里没 pytest → 自动补。"""
+        result = [r for r in reqs if r]
+        if has_tests and not any(r.lower().startswith("pytest") for r in result):
+            result.append("pytest")
+        return result
+
+    # ===== 层 1: requirements.txt =====
+    req_file = os.path.join(base_dir, "requirements.txt")
+    if os.path.isfile(req_file):
+        try:
+            with open(req_file, 'r', encoding='utf-8') as f:
+                pkgs = []
+                for line in f:
+                    pkg = _extract_pkg_name_from_req(line)
+                    if pkg:
+                        pkgs.append(pkg)
+            if pkgs:
+                final = _finalize(pkgs)
+                print(f"📦 从 requirements.txt 加载 {len(pkgs)} 个依赖: {final}")
+                return final
+        except OSError as e:
+            print(f"⚠️ requirements.txt 读取失败: {e}")
+
+    # ===== 层 2: pyproject.toml =====
+    pyproject = os.path.join(base_dir, "pyproject.toml")
+    if os.path.isfile(pyproject):
+        try:
+            try:
+                import tomllib  # type: ignore  # Python 3.11+
+            except ImportError:
+                import tomli as tomllib  # type: ignore  # Python 3.10 + tomli
+            with open(pyproject, 'rb') as f:
+                data = tomllib.load(f)
+            deps = data.get("project", {}).get("dependencies", []) or []
+            pkgs = []
+            for d in deps:
+                pkg = _extract_pkg_name_from_req(str(d))
+                if pkg:
+                    pkgs.append(pkg)
+            if pkgs:
+                final = _finalize(pkgs)
+                print(f"📦 从 pyproject.toml 加载 {len(pkgs)} 个依赖: {final}")
+                return final
+        except ImportError:
+            print("⚠️ 无 toml 解析器（Python 3.10 无 tomllib 且未装 tomli），降级 AST 扫描")
+        except Exception as e:
+            print(f"⚠️ pyproject.toml 解析失败: {e}，降级 AST 扫描")
+
+    # ===== 层 3: AST 扫描（兜底） =====
+    print("📦 启动 AST 依赖扫描（兜底）")
+    all_imports: set[str] = set()
+    for code in base_files.values():
+        try:
+            tree = ast.parse(code)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        all_imports.add(alias.name.split('.')[0])
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level and node.level > 0:
+                        continue  # 相对导入忽略
+                    if node.module:
+                        all_imports.add(node.module.split('.')[0])
+        except SyntaxError:
+            pass
+
+    stdlib = sys.stdlib_module_names
+    project_top_dirs = {k.split("/")[0] for k in base_files if "/" in k}
+    project_top_dirs.update({"src", "tests"})   # 硬豁免
+
+    third_party = all_imports - stdlib - project_top_dirs
+    result = [IMPORT_NAME_TO_PYPI.get(m, m) for m in sorted(third_party)]
+    final = _finalize(result)
+    print(f"📦 AST 扫描识别到 {len(result)} 个第三方依赖: {final}")
+    return final
+
 
 # ================= MCP 异步执行器 =================
 class MCPAsyncExecutor:
@@ -1123,13 +1245,18 @@ def run_agent_task(self, requirement: str, project_id: str | None = None):
             try:
                 base_files = load_base_files(project_id)
                 if not base_files:
-                    print(f"base 目录为空: {project_id}/base")
+                    print(f"🚨 base 目录为空: {project_id}/base")
                     return {"status": "FAILED", "error": f"base 目录 {project_id}/base 为空或不存在"}
                 state.files = base_files
-                state.original_files = dict(base_files)   # 🌟 新增：保存 base 快照（diff 基准）
-                print(f"📚 已从 base 加载 {len(base_files)} 个文件（已保存 base 快照）")
+                state.original_files = dict(base_files)   # 🌟 保存 base 快照（diff 基准）
+                # 🌟 Step 6c: 自动识别 base 的第三方依赖
+                state.requirements = _detect_base_dependencies(base_files, project_id)
+                print(
+                    f"📚 已从 base 加载 {len(base_files)} 个文件"
+                    f"（已保存 base 快照，requirements={state.requirements}）"
+                )
             except RuntimeError as e:
-                print(f"{e}")
+                print(f"🚨 {e}")
                 return {"status": "FAILED", "error": str(e)}
 
     while state.phase not in ["SUCCESS", "FAILED"]:
