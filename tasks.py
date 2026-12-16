@@ -86,6 +86,9 @@ class AgentState:
         self.same_error_count = 0
         self.is_success = False
         self.baseline_signatures: set[str] = set()   # 🌟 新增
+        # 🌟 Step 6b: Fixer 幻觉防御
+        self.last_fixer_output_hash: str | None = None
+        self.fixer_hallucination_count: int = 0
 
     def to_dict(self):
         return {
@@ -107,6 +110,8 @@ class AgentState:
             "same_error_count": self.same_error_count,
             "is_success": self.is_success,
             "baseline_signatures": list(self.baseline_signatures),   # 🌟 新增
+            "last_fixer_output_hash": self.last_fixer_output_hash,
+            "fixer_hallucination_count": self.fixer_hallucination_count,
         }
 
     @classmethod
@@ -131,6 +136,9 @@ class AgentState:
         state.same_error_count = data.get("same_error_count", 0)
         state.is_success = data.get("is_success", False)
         state.baseline_signatures = set(data.get("baseline_signatures", []))   # 🌟 新增
+        # 🌟 Step 6b
+        state.last_fixer_output_hash = data.get("last_fixer_output_hash")
+        state.fixer_hallucination_count = data.get("fixer_hallucination_count", 0)
         return state
 
 
@@ -379,6 +387,84 @@ def _build_review_diff(state: AgentState, max_per_file: int = 5000) -> tuple[str
         diff_parts.append(d)
 
     return "\n".join(diff_parts), truncated
+
+# ================= 🌟 新增：Fixer 幻觉检测（Step 6b） =================
+
+def _detect_fixer_hallucination(
+    original_files: dict[str, str],
+    fixed_files: dict[str, str],
+    error_log: str,
+) -> list[str]:
+    """
+    检测 Fixer 输出中可疑的顶层符号变更，返回可疑项描述列表。
+    不物理拦截，只供上层做"警告 + 计数熔断"。
+
+    检测两类幻觉：
+    1. 改名：原有顶层 X 消失，出现 _X（前导下划线版本）
+    2. 凭空新增：出现 error_log 未提到的顶层符号
+
+    exempt（豁免白名单）：
+    - error_log 中明确提到"缺失"的符号（has no attribute / Undefined name / is not defined）
+    - error_log 是 REVIEW_FAIL 时，审查意见里提到的所有标识符
+    """
+    import ast as _ast
+
+    # ===== 白名单：从 error_log 提取"明确需要处理的符号" =====
+    exempt: set[str] = set()
+    for pattern in (
+        r'has no attribute "([^"]+)"',
+        r"Undefined name `([^`]+)`",
+        r"name '([^']+)' is not defined",
+    ):
+        for m in re.finditer(pattern, error_log or ""):
+            exempt.add(m.group(1))
+
+    # REVIEW_FAIL 场景：审查意见里的标识符（反引号 / 引号包裹的都算）
+    if "代码审查未通过" in (error_log or ""):
+        for m in re.finditer(r'[`"\']([A-Za-z_][A-Za-z0-9_.]*)[`"\']', error_log):
+            exempt.add(m.group(1).split('.')[-1])
+
+    suspicious: list[str] = []
+
+    for filepath, fixed_code in fixed_files.items():
+        orig = original_files.get(filepath)
+        if orig is None:
+            continue  # 新增文件（原本不存在），无基准可对比，跳过
+
+        try:
+            orig_tree = _ast.parse(orig)
+            fix_tree = _ast.parse(fixed_code)
+        except SyntaxError:
+            continue
+
+        orig_names = {n.name for n in orig_tree.body if hasattr(n, 'name')}
+        fix_names = {n.name for n in fix_tree.body if hasattr(n, 'name')}
+
+        # ===== 检测 1：改名信号（X 消失 + _X 出现） =====
+        for orig_name in orig_names:
+            if orig_name.startswith("_"):
+                continue  # 已是下划线开头，不参与改名检测（避免 _x → __x 误报）
+            if orig_name in fix_names:
+                continue  # 原符号还在，不算改名
+            underscored = f"_{orig_name}"
+            if underscored in fix_names:
+                suspicious.append(
+                    f"@{filepath}: 疑似改名 {orig_name} → {underscored}"
+                )
+
+        # ===== 检测 2：凭空新增顶层符号（不在白名单） =====
+        added = fix_names - orig_names
+        for name in added:
+            # 改名信号的另一面，已经在检测 1 报过，跳过
+            if name.startswith("_") and name[1:] in orig_names:
+                continue
+            if name in exempt:
+                continue
+            suspicious.append(
+                f"@{filepath}: 可疑新增顶层符号 {name}（error_log 未提及）"
+            )
+
+    return suspicious
 
 
 # ================= MCP 异步执行器 =================
@@ -923,9 +1009,35 @@ def handle_fixing(state: AgentState, trace: Trace):
         f"当前需要修复的相关代码（已按拓扑顺序严格排序）：\n{sliced_files_str}\n"
         f"【Infra 修复死命令 - 拓扑自洽】1. 自上而下修复。2. 一次性输出所有需要同步修改的调用方文件。"
         f"3. 禁止震荡。4. 【属性缺失特判】：遇到 'has no attribute' 且已提供源文件时，立即补充定义。"
+        f"5. 【严禁改名】：不要给已有函数/类加前导下划线。"
+        f"6. 【严禁凭空新增】：error_log 未提到的符号不能瞎加。"
     )
     fixed_code_out = call_llm(prompts.FIXER_CODER_PROMPT, fix_code_prompt, trace, f"Fixer_Code_Try{state.attempt}")
+
+    # 🌟 Step 6b: last_fixer_output_hash 熔断（Fixer 完全无变化）
+    _fixer_hash = hashlib.md5(fixed_code_out.encode('utf-8')).hexdigest()
+    if _fixer_hash == state.last_fixer_output_hash:
+        print("🚨 Fixer 输出与上次完全相同（零进展），熔断")
+        state.phase = "FAILED"
+        return
+    state.last_fixer_output_hash = _fixer_hash
+
     fixed_files = parse_multi_files(fixed_code_out)
+
+    # 🌟 Step 6b: 幻觉检测（软警告 + 计数熔断）
+    if fixed_files:
+        suspicious = _detect_fixer_hallucination(state.files, fixed_files, compressed_error)
+        if suspicious:
+            print(f"⚠️ Fixer 幻觉迹象（第 {state.fixer_hallucination_count + 1} 次）：")
+            for s in suspicious:
+                print(f"    {s}")
+            state.fixer_hallucination_count += 1
+            if state.fixer_hallucination_count >= 2:
+                print("🚨 连续 2 次 Fixer 输出含幻觉信号，熔断")
+                state.phase = "FAILED"
+                return
+        else:
+            state.fixer_hallucination_count = 0
 
     if fixed_files:
         contract_self_errors = ["empty-body", "Missing return statement", "syntax", "unused-ignore", "annotation-unchecked"]
