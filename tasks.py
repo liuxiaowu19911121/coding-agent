@@ -83,6 +83,7 @@ class AgentState:
         self.last_error_hash = None
         self.same_error_count = 0
         self.is_success = False
+        self.baseline_signatures: set[str] = set()   # 🌟 新增
 
     def to_dict(self):
         return {
@@ -102,6 +103,7 @@ class AgentState:
             "last_error_hash": self.last_error_hash,
             "same_error_count": self.same_error_count,
             "is_success": self.is_success,
+            "baseline_signatures": list(self.baseline_signatures),   # 🌟 新增
         }
 
     @classmethod
@@ -124,6 +126,7 @@ class AgentState:
         state.last_error_hash = data.get("last_error_hash")
         state.same_error_count = data.get("same_error_count", 0)
         state.is_success = data.get("is_success", False)
+        state.baseline_signatures = set(data.get("baseline_signatures", []))   # 🌟 新增
         return state
 
 
@@ -176,6 +179,70 @@ def extract_error_trace(error_log: str, max_chars: int = 3000) -> str:
             critical_lines = ["[未找到明确异常关键字，展示日志尾部]"] + error_log[-1000:].split('\n')
     result = '\n'.join(critical_lines)
     return result[:max_chars] if len(result) > max_chars else result
+
+# ================= 🌟 新增：Baseline 错误签名（回归门禁） =================
+
+def _sig_to_str(sig: tuple) -> str:
+    """把签名 tuple 转成可序列化的字符串，用于 set 存储和 JSON 持久化。"""
+    return "|".join(str(x) for x in sig)
+
+
+def _extract_error_signatures(error_log: str) -> set[tuple]:
+    """
+    从 error_log 提取归一化错误签名。**忽略行号**（代码改动会挪行号）。
+
+    支持两类格式：
+    - Mypy: "file.py:LINE: error: MESSAGE [code]"  →  ("mypy", file, code, message)
+    - Pytest: "FAILED tests/test_x.py::test_y - ..."  →  ("pytest", test_id)
+
+    Ruff 不在处理范围内（baseline 采集时 Ruff 被跳过，永远不会出现在 baseline 中）。
+    """
+    sigs: set[tuple] = set()
+    if not error_log:
+        return sigs
+
+    for line in error_log.split('\n'):
+        s = line.strip()
+        # Mypy
+        m = re.match(r'^([^:\s]+\.py):\d+: error: (.+?)\s+\[([\w-]+)\]$', s)
+        if m:
+            sigs.add(('mypy', m.group(1), m.group(3), m.group(2).strip()))
+            continue
+        # Pytest FAILED
+        m = re.match(r'^FAILED\s+(\S+)\s+-', s)
+        if m:
+            sigs.add(('pytest', m.group(1)))
+            continue
+
+    return sigs
+
+
+def _filter_error_log(error_log: str, baseline_sig_strs: set[str]) -> str:
+    """
+    从 error_log 中过滤掉所有 baseline 已有的错误行，只保留新增错误。
+    仅处理 Mypy 和 Pytest 的错误摘要行（其余行原样保留）。
+    """
+    if not error_log or not baseline_sig_strs:
+        return error_log
+
+    kept = []
+    for line in error_log.split('\n'):
+        s = line.strip()
+        # Mypy
+        m = re.match(r'^([^:\s]+\.py):\d+: error: (.+?)\s+\[([\w-]+)\]$', s)
+        if m:
+            sig = ('mypy', m.group(1), m.group(3), m.group(2).strip())
+            if _sig_to_str(sig) in baseline_sig_strs:
+                continue
+        # Pytest FAILED
+        m = re.match(r'^FAILED\s+(\S+)\s+-', s)
+        if m:
+            sig = ('pytest', m.group(1))
+            if _sig_to_str(sig) in baseline_sig_strs:
+                continue
+        kept.append(line)
+
+    return '\n'.join(kept)
 
 
 def call_llm(system_prompt, user_content, trace, span_name):
@@ -395,6 +462,29 @@ def handle_analyzing(state: AgentState, trace: Trace):
         state.phase = "FAILED"
         return
 
+    # 🌟 Baseline 采集：在 session 上（= base 副本）跑一次 Mypy + Pytest
+    # 目的：识别存量项目既有失败，EVALUATING 时过滤掉它们，只关注"新引入的失败"
+    print("📊 采集 baseline（在未改动的 base 上跑 Mypy + Pytest）...")
+    with Span("Baseline_Eval") as s_base:
+        b_success, b_error, _ = call_mcp_sandbox(
+            {},  # 空变更 → session 是 base 副本，Mypy/Pytest 结果即 base 基线
+            state.requirements,
+            workspace_dir=state.workspace_dir,
+        )
+        if b_success:
+            s_base.set_attribute("baseline_status", "clean")
+            print("📊 baseline 干净（base 无既有 Mypy/Pytest 错误）")
+        else:
+            sigs = _extract_error_signatures(b_error or "")
+            state.baseline_signatures = {_sig_to_str(sig) for sig in sigs}
+            s_base.set_attribute("baseline_status", f"dirty:{len(sigs)}")
+            print(f"📊 baseline 检测到 {len(sigs)} 个既有错误（后续 EVALUATING 会自动过滤）")
+            for sig_str in list(state.baseline_signatures)[:5]:
+                print(f"    - {sig_str}")
+            if len(state.baseline_signatures) > 5:
+                print(f"    ... 还有 {len(state.baseline_signatures) - 5} 个")
+    trace.add_span(s_base)
+
     state.phase = "PLANNING"
 
 
@@ -540,6 +630,31 @@ def handle_evaluating(state: AgentState, trace: Trace):
     if success:
         state.phase = "REVIEWING"
         return
+
+    # 🌟 Baseline 过滤：如果失败但错误全是 baseline 已有的 → 视为通过
+    if state.mode == "existing" and state.baseline_signatures and state.error_log:
+        current_sigs = _extract_error_signatures(state.error_log)
+        if current_sigs:
+            new_sigs = {
+                sig for sig in current_sigs
+                if _sig_to_str(sig) not in state.baseline_signatures
+            }
+            if not new_sigs:
+                # 全是 baseline 既有错误，无新增失败
+                print(
+                    f"✅ 所有错误均为 baseline 既有（共 {len(current_sigs)} 个），"
+                    f"无新增失败，视为通过"
+                )
+                state.error_log = ""
+                state.phase = "REVIEWING"
+                return
+            else:
+                filtered = _filter_error_log(state.error_log, state.baseline_signatures)
+                print(
+                    f"⚠️ 新增 {len(new_sigs)} 个错误，"
+                    f"已过滤 {len(current_sigs) - len(new_sigs)} 个 baseline 既有错误"
+                )
+                state.error_log = filtered
 
     compressed_error = extract_error_trace(state.error_log)
     state.error_log = compressed_error
@@ -823,6 +938,15 @@ def run_agent_task(self, requirement: str, project_id: str | None = None):
 
     if state.phase == "SUCCESS":
         redis_client.delete(redis_key)
+        # 🌟 Session 目录清理（存量模式）
+        if state.mode == "existing" and state.workspace_dir:
+            session_dir = os.path.join(HOST_WORKSPACES_ROOT, state.workspace_dir)
+            try:
+                import shutil as _shutil
+                _shutil.rmtree(session_dir, ignore_errors=True)
+                print(f"🧹 已清理 session: {session_dir}")
+            except Exception as e:
+                print(f"⚠️ session 清理失败: {e}")
         trace.print_report()
         return {"status": "SUCCESS", "files": state.files}
     else:

@@ -221,15 +221,16 @@ def run_test(
             container.put_archive(container_workdir, config_stream)
 
         # 🌟 Ruff 扫描范围：存量模式只扫 changed_files（C3-a）
+        # --no-cache 防止 .ruff_cache 污染 session（容器内 nobody 写的文件 host 侧难清理）
         if is_existing_mode:
             py_changed = [f for f in changed_keys if f.endswith(".py")]
             if py_changed:
                 ruff_paths = " ".join(shlex.quote(f) for f in py_changed)
-                ruff_cmd = f"ruff check --fix --unsafe-fixes {ruff_paths}"
+                ruff_cmd = f"ruff check --no-cache --fix --unsafe-fixes {ruff_paths}"
             else:
                 ruff_cmd = "true"
         else:
-            ruff_cmd = "ruff check --fix --unsafe-fixes ."
+            ruff_cmd = "ruff check --no-cache --fix --unsafe-fixes ."
 
         ruff_res = container.exec_run(cmd=ruff_cmd, workdir=container_workdir, user="nobody")
 

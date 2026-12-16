@@ -387,24 +387,57 @@ def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, st
                 new_imports.append(ast.parse(import_str).body[0])
                 existing_imports.add(import_str)
 
-        # ================= 重新组装 AST 树 =================
+                # ================= 重新组装 AST 树 =================
         final_body = []
         
-        # 1. 优先保留 __future__
+        # 🌟 1. Docstring 必须在最前（否则变成普通字符串表达式，触发 E402）
+        original_has_docstring = (
+            bool(original_tree.body)
+            and isinstance(original_tree.body[0], ast.Expr)
+            and isinstance(original_tree.body[0].value, ast.Constant)
+            and isinstance(original_tree.body[0].value.value, str)
+        )
+        docstring_node = original_tree.body[0] if original_has_docstring else None
+        if docstring_node is not None:
+            final_body.append(docstring_node)
+        
+        # 🌟 2. __future__ imports 紧随 docstring
         for node in original_tree.body:
             if isinstance(node, ast.ImportFrom) and node.module == "__future__":
                 final_body.append(node)
-                
-        # 2. 插入新导入的节点
+        
+        # 🌟 3. 保留原树所有 import（避免重复）
+        existing_import_strs = {
+            ast.unparse(n).strip() for n in final_body
+            if isinstance(n, (ast.Import, ast.ImportFrom))
+        }
+        for node in original_tree.body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                    continue
+                imp_str = ast.unparse(node).strip()
+                if imp_str not in existing_import_strs:
+                    final_body.append(node)
+                    existing_import_strs.add(imp_str)
+        
+        # 🌟 4. 追加 new_imports（智能导包 + typing 兜底）—— 仍在 import 区
         for imp in new_imports:
-            if ast.unparse(imp).strip() not in [ast.unparse(n).strip() for n in final_body]:
+            imp_str = ast.unparse(imp).strip()
+            if imp_str not in existing_import_strs:
                 final_body.append(imp)
-                
-        # 3. 遍历原树替换节点 + 收集原有顶层名字
+                existing_import_strs.add(imp_str)
+        
+        # 5. 遍历原树非 import 节点（替换/保留）
         replaced_count = 0
         original_top_names = set()
         for node in original_tree.body:
+            # 跳过 docstring
+            if docstring_node is not None and node is docstring_node:
+                continue
+            # 跳过 __future__ 和 import（已在前面处理）
             if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                continue
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
             if hasattr(node, 'name'):
                 original_top_names.add(node.name)
@@ -414,8 +447,7 @@ def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, st
             else:
                 final_body.append(node)
 
-        # 🌟 4. 追加 fixed_tree 中新增的顶层函数/类（存量迭代的核心场景）
-        # 按 fixed_tree.body 的原始顺序追加，保持 Fixer 的意图顺序
+        # 🌟 6. 追加 fixed_tree 中新增的顶层函数/类
         added_count = 0
         for node in fixed_tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -424,7 +456,7 @@ def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, st
                     added_count += 1
                     print(f"🪄 新增节点保留：{filepath} += {node.name}")
 
-        # 5. 如果发生了替换/新增/新导入，则更新原文件
+        # 7. 如果发生了替换/新增/新导入，则更新原文件
         if replaced_count > 0 or added_count > 0 or new_imports:
             # 🌟 核心修复：全局 import 去重
             seen_imports = set()

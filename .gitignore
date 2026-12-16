@@ -1,2 +1,18 @@
-__pycache__
+# Python caches
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# IDE
+.idea/
+.vscode/
+
+# Env / secrets
 .env
+venv/
+.venv/
+
+# 沙箱 / session 数据（禁止入库）
+*.log
