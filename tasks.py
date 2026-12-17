@@ -343,12 +343,16 @@ def _generate_unified_diff(
     old_content: str | None,
     new_content: str,
 ) -> str:
-    """生成单个文件的 unified diff。old_content=None 表示新增文件。"""
+    """生成单个文件的 unified diff。old_content=None 表示新增文件。
+
+    输出是**标准 git unified diff 格式**，可直接 git apply。
+    """
     old_lines = (old_content or "").splitlines(keepends=True)
     new_lines = new_content.splitlines(keepends=True)
 
     if old_content is None:
-        header = f"--- /dev/null (新增文件)\n+++ b/{filepath}\n"
+        # git apply 要求 new file header 严格是 /dev/null（不能带额外注释）
+        header = f"--- /dev/null\n+++ b/{filepath}\n"
     else:
         header = f"--- a/{filepath}\n+++ b/{filepath}\n"
 
@@ -387,6 +391,44 @@ def _build_review_diff(state: AgentState, max_per_file: int = 5000) -> tuple[str
         diff_parts.append(d)
 
     return "\n".join(diff_parts), truncated
+
+# ================= 🌟 新增：最终 patch 生成（Step 7a） =================
+
+def _build_final_patch(state: AgentState) -> str:
+    """
+    构造最终 patch（用于 git apply）。
+    - 存量模式：original_files vs files（含新增 / 修改）
+    - 绿地模式：files 全量作为新增文件
+
+    不做截断——patch 是给用户 git apply 的最终产物，截断会破坏格式合法性。
+    """
+    if state.mode == "existing":
+        base_for_diff = state.original_files
+    else:
+        # 绿地模式：所有 state.files 都算新增（不存在 original_files）
+        base_for_diff = {}
+
+    diff_parts: list[str] = []
+    for f in sorted(state.files):
+        old = base_for_diff.get(f)   # None → 新增文件
+        new = state.files[f]
+        if old is None:
+            d = _generate_unified_diff(f, None, new)
+        elif old != new:
+            d = _generate_unified_diff(f, old, new)
+        else:
+            continue
+        if d:
+            # 🌟 关键修复：确保每个文件 diff 以 \n 结尾
+            # （state.files 经 parse_multi_files.strip() 后通常无末尾 \n，
+            #  unified_diff 输出的最后一行可能不带 \n，多文件拼接时会 corrupt）
+            if not d.endswith("\n"):
+                d += "\n"
+            diff_parts.append(d)
+
+    patch = "".join(diff_parts)   # 每个 part 都以 \n 结尾，直接拼接
+    print(f"📦 最终 patch 长度: {len(patch)} 字符，涵盖 {len(diff_parts)} 个文件")
+    return patch
 
 # ================= 🌟 新增：Fixer 幻觉检测（Step 6b） =================
 
@@ -1278,6 +1320,9 @@ def run_agent_task(self, requirement: str, project_id: str | None = None):
 
     if state.phase == "SUCCESS":
         redis_client.delete(redis_key)
+        # 🌟 Step 7a: 生成最终 patch（必须在 session 清理前——虽然不依赖 session，
+        #               但逻辑上 patch 是产出，session 是运行时临时资源）
+        patch_str = _build_final_patch(state)
         # 🌟 Session 目录清理（存量模式）
         if state.mode == "existing" and state.workspace_dir:
             session_dir = os.path.join(HOST_WORKSPACES_ROOT, state.workspace_dir)
@@ -1288,7 +1333,11 @@ def run_agent_task(self, requirement: str, project_id: str | None = None):
             except Exception as e:
                 print(f"⚠️ session 清理失败: {e}")
         trace.print_report()
-        return {"status": "SUCCESS", "files": state.files}
+        return {
+            "status": "SUCCESS",
+            "files": state.files,
+            "patch": patch_str,
+        }
     else:
         trace.print_report()
         return {"status": "FAILED", "error": f"在状态 {state.phase} 时任务失败或熔断"}
