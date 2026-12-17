@@ -920,6 +920,7 @@ def _commit_state_to_base(state: AgentState, task_id: str) -> tuple[bool, str]:
     将 state.files 写回 project 的 base 目录（存量模式 persist=True 时调用）。
     - 乐观锁：当前 base hash 与 state.base_hash 不一致 → 拒绝提交
     - 备份旧 base .py 到 <project_id>/.snapshots/<task_id>/
+    - 写入 _manifest.json 记录 added/modified/deleted，便于一键回滚
     - 只写 .py 文件；保留 .ruff.toml 等非 .py 文件
     - 单文件原子替换（tmp + os.replace）
     """
@@ -940,7 +941,23 @@ def _commit_state_to_base(state: AgentState, task_id: str) -> tuple[bool, str]:
     if state.base_hash and current_hash != state.base_hash:
         return False, "base 已被其他任务修改（乐观锁冲突），请重试"
 
-    # 备份旧 base .py 到快照目录
+    # 计算变更清单（仅 .py）
+    added_files = sorted(
+        f for f in state.files
+        if f.endswith(".py") and f not in current_base_files
+    )
+    modified_files = sorted(
+        f for f in state.files
+        if f.endswith(".py")
+        and f in current_base_files
+        and state.files[f] != current_base_files[f]
+    )
+    deleted_files = sorted(
+        f for f in current_base_files
+        if f.endswith(".py") and f not in state.files
+    )
+
+    # 备份旧 base .py 到快照目录 + 写清单
     snapshot_dir = os.path.join(
         HOST_WORKSPACES_ROOT, project_id, ".snapshots", task_id
     )
@@ -951,6 +968,16 @@ def _commit_state_to_base(state: AgentState, task_id: str) -> tuple[bool, str]:
             os.makedirs(os.path.dirname(sp), exist_ok=True)
             with open(sp, "w", encoding="utf-8") as fh:
                 fh.write(content)
+
+        manifest = {
+            "task_id": task_id,
+            "added": added_files,
+            "modified": modified_files,
+            "deleted": deleted_files,
+        }
+        manifest_path = os.path.join(snapshot_dir, "_manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f"⚠️ 备份旧 base 快照失败（忽略）: {e}")
 
@@ -974,7 +1001,56 @@ def _commit_state_to_base(state: AgentState, task_id: str) -> tuple[bool, str]:
         return False, f"写回 base 失败: {e}"
 
     state.committed = True
-    return True, f"已写回 {written} 个 .py 文件到 base，快照: .snapshots/{task_id}"
+    return (
+        True,
+        f"已写回 {written} 个 .py 到 base"
+        f"（新增 {len(added_files)} / 修改 {len(modified_files)} / 删除 {len(deleted_files)}），"
+        f"快照: .snapshots/{task_id}",
+    )
+
+
+def _rollback_base_from_snapshot(project_id: str, task_id: str) -> tuple[bool, str]:
+    """
+    根据 .snapshots/<task_id>/_manifest.json 回滚 base：
+    - 删除 manifest.added 中的文件
+    - 从快照还原 manifest.modified / manifest.deleted 中的文件
+    """
+    import shutil as _shutil
+
+    snapshot_dir = os.path.join(
+        HOST_WORKSPACES_ROOT, project_id, ".snapshots", task_id
+    )
+    base_dir = os.path.join(HOST_WORKSPACES_ROOT, project_id, "base")
+    manifest_path = os.path.join(snapshot_dir, "_manifest.json")
+
+    if not os.path.isdir(snapshot_dir):
+        return False, f"快照目录不存在: {snapshot_dir}"
+    if not os.path.isfile(manifest_path):
+        return False, f"快照缺少 _manifest.json: {manifest_path}"
+
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except Exception as e:
+        return False, f"读取 _manifest.json 失败: {e}"
+
+    removed = 0
+    for rel in manifest.get("added", []):
+        full = os.path.join(base_dir, rel)
+        if os.path.isfile(full):
+            os.remove(full)
+            removed += 1
+
+    restored = 0
+    for rel in manifest.get("modified", []) + manifest.get("deleted", []):
+        src = os.path.join(snapshot_dir, rel)
+        if os.path.isfile(src):
+            dst = os.path.join(base_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            _shutil.copy2(src, dst)
+            restored += 1
+
+    return True, f"回滚完成：删除新增 {removed} 个，还原 {restored} 个"
 
 # ================= MCP 异步执行器 =================
 class MCPAsyncExecutor:
