@@ -67,10 +67,14 @@ class AgentState:
         requirement: str,
         mode: str = "greenfield",
         workspace_dir: str | None = None,
+        persist: bool = False,              # 🌟 Step 8a
     ):
         self.requirement = requirement
         self.mode = mode
         self.workspace_dir = workspace_dir
+        self.persist = persist              # 🌟 Step 8a
+        self.base_hash: str | None = None   # 🌟 Step 8a
+        self.committed: bool = False        # 🌟 Step 8a
         self.plan = ""
         self.files: dict[str, str] = {}
         self.original_files: dict[str, str] = {}   # 🌟 新增：base 快照（diff 基准）
@@ -116,6 +120,10 @@ class AgentState:
             "fixer_hallucination_count": self.fixer_hallucination_count,
             # 🌟 Step 7b
             "baseline_tests_generated": self.baseline_tests_generated,
+            # 🌟 Step 8a
+            "persist": self.persist,
+            "base_hash": self.base_hash,
+            "committed": self.committed,
         }
 
     @classmethod
@@ -145,6 +153,10 @@ class AgentState:
         state.fixer_hallucination_count = data.get("fixer_hallucination_count", 0)
         # 🌟 Step 7b
         state.baseline_tests_generated = data.get("baseline_tests_generated", False)
+        # 🌟 Step 8a
+        state.persist = data.get("persist", False)
+        state.base_hash = data.get("base_hash")
+        state.committed = data.get("committed", False)
         return state
 
 
@@ -890,6 +902,80 @@ def _compute_affected_tests(state: AgentState) -> tuple[list[str] | None, str]:
 
     return sorted(affected), f"affected {len(affected)}/{len(all_test_files)}"
 
+# ================= 🌟 新增：多轮迭代 / Base 持久化（Step 8a） =================
+
+def _compute_files_hash(files: dict[str, str]) -> str:
+    """对 .py 文件快照做稳定哈希，用于乐观锁并发控制。"""
+    h = hashlib.sha256()
+    for k in sorted(files.keys()):
+        h.update(k.encode("utf-8"))
+        h.update(b"\0")
+        h.update(files[k].encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _commit_state_to_base(state: AgentState, task_id: str) -> tuple[bool, str]:
+    """
+    将 state.files 写回 project 的 base 目录（存量模式 persist=True 时调用）。
+    - 乐观锁：当前 base hash 与 state.base_hash 不一致 → 拒绝提交
+    - 备份旧 base .py 到 <project_id>/.snapshots/<task_id>/
+    - 只写 .py 文件；保留 .ruff.toml 等非 .py 文件
+    - 单文件原子替换（tmp + os.replace）
+    """
+    if not state.workspace_dir:
+        return False, "workspace_dir 为空"
+
+    project_id = state.workspace_dir.split("/", 1)[0]
+    base_dir = os.path.join(HOST_WORKSPACES_ROOT, project_id, "base")
+    if not os.path.isdir(base_dir):
+        return False, f"base 目录不存在: {base_dir}"
+
+    try:
+        current_base_files = load_base_files(project_id)
+    except Exception as e:
+        return False, f"读取当前 base 失败: {e}"
+
+    current_hash = _compute_files_hash(current_base_files)
+    if state.base_hash and current_hash != state.base_hash:
+        return False, "base 已被其他任务修改（乐观锁冲突），请重试"
+
+    # 备份旧 base .py 到快照目录
+    snapshot_dir = os.path.join(
+        HOST_WORKSPACES_ROOT, project_id, ".snapshots", task_id
+    )
+    try:
+        os.makedirs(snapshot_dir, exist_ok=True)
+        for f, content in current_base_files.items():
+            sp = os.path.join(snapshot_dir, f)
+            os.makedirs(os.path.dirname(sp), exist_ok=True)
+            with open(sp, "w", encoding="utf-8") as fh:
+                fh.write(content)
+    except Exception as e:
+        print(f"⚠️ 备份旧 base 快照失败（忽略）: {e}")
+
+    # 写回 state.files 的所有 .py 文件
+    written = 0
+    try:
+        for rel_path, content in state.files.items():
+            if not rel_path.endswith(".py"):
+                continue
+            rel_clean = rel_path.lstrip("/")
+            if ".." in rel_clean.split("/"):
+                continue
+            full = os.path.join(base_dir, rel_clean)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            tmp = full + ".tmp_commit"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp, full)
+            written += 1
+    except Exception as e:
+        return False, f"写回 base 失败: {e}"
+
+    state.committed = True
+    return True, f"已写回 {written} 个 .py 文件到 base，快照: .snapshots/{task_id}"
+
 # ================= MCP 异步执行器 =================
 class MCPAsyncExecutor:
     def __init__(self, max_workers=5):
@@ -1545,7 +1631,12 @@ redis_client = redis.Redis(host='localhost', port=6379, db=1, decode_responses=T
 
 
 @app.task(bind=True, max_retries=3)
-def run_agent_task(self, requirement: str, project_id: str | None = None):
+def run_agent_task(
+    self,
+    requirement: str,
+    project_id: str | None = None,
+    persist: bool = False,              # 🌟 Step 8a
+):
     """
     存量模式：传 project_id（如 "project_study"）。
        - session 目录由 task_id 生成：<project_id>/<task_id>
@@ -1567,7 +1658,12 @@ def run_agent_task(self, requirement: str, project_id: str | None = None):
         print(f"\n[Worker] 开始处理任务: {task_id}")
         mode = "existing" if project_id else "greenfield"
         workspace_dir = f"{project_id}/{task_id}" if project_id else None
-        state = AgentState(requirement, mode=mode, workspace_dir=workspace_dir)
+        state = AgentState(
+            requirement,
+            mode=mode,
+            workspace_dir=workspace_dir,
+            persist=persist,            # 🌟 Step 8a
+        )
 
         if mode == "existing":
             try:
@@ -1577,6 +1673,7 @@ def run_agent_task(self, requirement: str, project_id: str | None = None):
                     return {"status": "FAILED", "error": f"base 目录 {project_id}/base 为空或不存在"}
                 state.files = base_files
                 state.original_files = dict(base_files)   # 🌟 保存 base 快照（diff 基准）
+                state.base_hash = _compute_files_hash(base_files)  # 🌟 Step 8a: 乐观锁基准
                 # 🌟 Step 6c: 自动识别 base 的第三方依赖
                 state.requirements = _detect_base_dependencies(base_files, project_id)
                 print(
@@ -1606,11 +1703,28 @@ def run_agent_task(self, requirement: str, project_id: str | None = None):
 
     if state.phase == "SUCCESS":
         redis_client.delete(redis_key)
-        # 🌟 Step 7a: 生成最终 patch（必须在 session 清理前——虽然不依赖 session，
-        #               但逻辑上 patch 是产出，session 是运行时临时资源）
         patch_str = _build_final_patch(state)
-        # 🌟 Session 目录清理（存量模式）
-        if state.mode == "existing" and state.workspace_dir:
+
+        # 🌟 Step 8a: persist=True 时把结果写回 base
+        committed = False
+        commit_error = ""
+        if state.mode == "existing" and state.persist:
+            committed, commit_msg = _commit_state_to_base(state, task_id)
+            if committed:
+                print(f"💾 已持久化到 base: {commit_msg}")
+            else:
+                commit_error = commit_msg
+                print(f"⚠️ 持久化到 base 失败: {commit_msg}")
+
+        # 🌟 Session 清理策略：
+        #   - 非持久化模式：SUCCESS 即清理
+        #   - 持久化模式：提交成功才清理；失败则保留供排查
+        should_clean_session = (
+            state.mode == "existing"
+            and state.workspace_dir
+            and (not state.persist or committed)
+        )
+        if should_clean_session:
             session_dir = os.path.join(HOST_WORKSPACES_ROOT, state.workspace_dir)
             try:
                 import shutil as _shutil
@@ -1618,12 +1732,17 @@ def run_agent_task(self, requirement: str, project_id: str | None = None):
                 print(f"🧹 已清理 session: {session_dir}")
             except Exception as e:
                 print(f"⚠️ session 清理失败: {e}")
+
         trace.print_report()
-        return {
+        result = {
             "status": "SUCCESS",
             "files": state.files,
             "patch": patch_str,
+            "committed": committed,
         }
+        if commit_error:
+            result["commit_error"] = commit_error
+        return result
     else:
         trace.print_report()
         return {"status": "FAILED", "error": f"在状态 {state.phase} 时任务失败或熔断"}
