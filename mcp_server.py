@@ -9,7 +9,8 @@ mcp = MCPServer("Agent-Sandbox")
 def run_sandbox_test(
     files: dict[str, str] | None = None,
     requirements: list[str] | None = None,
-    workspace_dir: str | None = None,       # 🌟 新增
+    workspace_dir: str | None = None,
+    test_targets: list[str] | None = None,  # 🌟 Step 7c
 ) -> str:
     """
     执行沙箱测试。
@@ -28,6 +29,7 @@ def run_sandbox_test(
             files=files or {},
             requirements=requirements or [],
             workspace_dir=workspace_dir,
+            test_targets=test_targets,
         )
         result = {
             "success": success,

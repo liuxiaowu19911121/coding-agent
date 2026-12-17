@@ -77,6 +77,7 @@ def run_test(
     requirements: list | None = None,
     timeout: int = 15,
     workspace_dir: str | None = None,
+    test_targets: list[str] | None = None,   # 🌟 Step 7c
 ) -> tuple[bool, str, dict]:
     if files is None:
         files = {}
@@ -294,9 +295,33 @@ def run_test(
             return False, f"[静态检查失败 - Mypy]\n{mypy_res.output.decode('utf-8')}", updated_files
 
         # ================= 阶段四：执行测试 =================
-        print("⚙️ 正在执行 pytest...")
+        safe_targets: list[str] = []
+        if is_existing_mode and test_targets:
+            for t in test_targets:
+                if (
+                    isinstance(t, str)
+                    and t.startswith("tests/")
+                    and t.endswith(".py")
+                    and ".." not in t
+                ):
+                    safe_targets.append(t)
+
+        if is_existing_mode and safe_targets:
+            targets_str = " ".join(shlex.quote(t) for t in safe_targets)
+            pytest_cmd = (
+                f"env PYTHONDONTWRITEBYTECODE=1 "
+                f"pytest {targets_str} -v -x -p no:cacheprovider"
+            )
+            print(f"🎯 正在执行增量 pytest（{len(safe_targets)} 个目标文件）...")
+        else:
+            pytest_cmd = (
+                "env PYTHONDONTWRITEBYTECODE=1 "
+                "pytest . -v -x -p no:cacheprovider"
+            )
+            print("⚙️ 正在执行全量 pytest...")
+
         exec_result = container.exec_run(
-            cmd="env PYTHONDONTWRITEBYTECODE=1 pytest . -v -x -p no:cacheprovider",         # 🌟 禁用 .pytest_cache
+            cmd=pytest_cmd,
             workdir=container_workdir,
             user="nobody",
         )

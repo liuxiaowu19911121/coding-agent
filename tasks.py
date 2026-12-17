@@ -726,6 +726,169 @@ def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
         state.files = old_files
         state.changed_files = old_changed
         return False
+    
+# ================= 🌟 新增：增量验证影响面分析（Step 7c） =================
+
+def _compute_affected_tests(state: AgentState) -> tuple[list[str] | None, str]:
+    """
+    根据 changed_files 计算受影响的测试文件列表。
+    返回 (test_targets, reason)：
+      - test_targets 为 None → 回退全量 pytest
+      - test_targets 为 list[str] → 只跑这些测试文件
+    """
+    if state.mode != "existing":
+        return None, "greenfield mode"
+
+    if not state.changed_files:
+        return None, "no changed_files"
+
+    # 1. 全局文件/契约/配置变更 → 直接全量（避免漏测）
+    for cf in state.changed_files:
+        if (
+            cf.endswith("contracts.py")
+            or cf.endswith("conftest.py")
+            or cf.endswith("__init__.py")
+            or cf in ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
+        ):
+            return None, f"global/config file changed: {cf}"
+
+    # 2. 收集所有有效测试文件
+    all_test_files: list[str] = []
+    for k in state.files:
+        if not k.startswith("tests/") or not k.endswith(".py"):
+            continue
+        base = k.rsplit("/", 1)[-1]
+        if base == "__init__.py":
+            continue
+        if base.startswith("test_") or base.endswith("_test.py"):
+            all_test_files.append(k)
+
+    if not all_test_files:
+        return None, "no test files in project"
+
+    # 3. 只改了测试文件（没改 src）→ 只跑改动测试
+    changed_src = {
+        f for f in state.changed_files
+        if f.startswith("src/") and f.endswith(".py")
+    }
+    changed_tests = {
+        f for f in state.changed_files
+        if f in all_test_files
+    }
+
+    if not changed_src:
+        if changed_tests:
+            return sorted(changed_tests), f"only test changes ({len(changed_tests)})"
+        return None, "no src changes and no test changes"
+
+    # 4. 构建文件级依赖图
+    mod_to_file: dict[str, str] = {}
+    for k in state.files:
+        if not k.endswith(".py"):
+            continue
+        mod = k[:-3].replace("/", ".")
+        if mod.endswith(".__init__"):
+            mod = mod[:-9]
+        mod_to_file[mod] = k
+
+    file_deps: dict[str, set[str]] = {}
+
+    for k, code in state.files.items():
+        if not k.endswith(".py"):
+            continue
+        deps: set[str] = set()
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            file_deps[k] = deps
+            continue
+
+        cur_dir = k.rsplit("/", 1)[0] if "/" in k else ""
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    target_mod = alias.name
+                    if target_mod in mod_to_file:
+                        deps.add(mod_to_file[target_mod])
+                    # 处理 import a.b.c 的前缀包
+                    parts = target_mod.split(".")
+                    for i in range(len(parts) - 1, 0, -1):
+                        sub = ".".join(parts[:i])
+                        if sub in mod_to_file:
+                            deps.add(mod_to_file[sub])
+                            break
+
+            elif isinstance(node, ast.ImportFrom):
+                # 处理相对导入
+                if node.level and node.level > 0:
+                    base_parts = cur_dir.split("/") if cur_dir else []
+                    up = node.level - 1
+                    if up > len(base_parts):
+                        continue
+                    if up > 0:
+                        base_parts = base_parts[:-up]
+                    mod_parts = base_parts + (node.module.split(".") if node.module else [])
+                    target_mod = ".".join(mod_parts)
+                else:
+                    target_mod = node.module or ""
+
+                # (a) 模块本身
+                if target_mod in mod_to_file:
+                    deps.add(mod_to_file[target_mod])
+                # (b) 模块.别名（可能是子模块）
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    full_mod = f"{target_mod}.{alias.name}" if target_mod else alias.name
+                    if full_mod in mod_to_file:
+                        deps.add(mod_to_file[full_mod])
+                # (c) 前缀包
+                parts = target_mod.split(".") if target_mod else []
+                for i in range(len(parts), 0, -1):
+                    sub = ".".join(parts[:i])
+                    if sub in mod_to_file:
+                        deps.add(mod_to_file[sub])
+                        break
+
+        file_deps[k] = deps
+
+    # 5. 传递闭包辅助函数
+    def get_trans_deps(start_file: str) -> set[str]:
+        seen: set[str] = set()
+        queue = list(file_deps.get(start_file, set()))
+        while queue:
+            cur = queue.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            queue.extend(file_deps.get(cur, set()))
+        return seen
+
+    # 6. conftest 依赖 changed_src → 全局影响，回退全量
+    for k in state.files:
+        if k.endswith("conftest.py"):
+            if get_trans_deps(k) & changed_src:
+                return None, f"conftest {k} depends on changed src"
+
+    # 7. 计算受影响测试
+    affected: set[str] = set(changed_tests)
+    for tf in all_test_files:
+        if tf in affected:
+            continue
+        if get_trans_deps(tf) & changed_src:
+            affected.add(tf)
+
+    if not affected:
+        return None, "no affected test identified (fallback to full)"
+
+    if len(affected) >= len(all_test_files):
+        return None, "all tests affected"
+
+    if len(all_test_files) >= 8 and len(affected) * 2 >= len(all_test_files):
+        return None, f"affected ratio too high ({len(affected)}/{len(all_test_files)})"
+
+    return sorted(affected), f"affected {len(affected)}/{len(all_test_files)}"
 
 # ================= MCP 异步执行器 =================
 class MCPAsyncExecutor:
@@ -754,10 +917,13 @@ def call_mcp_sandbox(
     files: dict,
     requirements: list,
     workspace_dir: str | None = None,
+    test_targets: list[str] | None = None,   # 🌟 Step 7c
 ) -> tuple[bool, str, dict]:
     args = {"files": files, "requirements": requirements}
     if workspace_dir:
         args["workspace_dir"] = workspace_dir
+    if test_targets:
+        args["test_targets"] = test_targets
 
     async def _async_call():
         async with Client("http://127.0.0.1:8000/mcp") as mcp_client:
@@ -1013,19 +1179,29 @@ def handle_evaluating(state: AgentState, trace: Trace):
     if state.mode == "existing":
         changed_only = {k: state.files[k] for k in state.changed_files if k in state.files}
         if not changed_only:
-            print("存量模式但 changed_files 为空，直接失败")
+            print("🚨 存量模式但 changed_files 为空，直接失败")
             state.phase = "FAILED"
             return
+
+        # 🌟 Step 7c: 计算受影响测试目标（None 表示全量）
+        test_targets, target_reason = _compute_affected_tests(state)
+        if test_targets is None:
+            print(f"🧪 回退全量 pytest：{target_reason}")
+        else:
+            print(f"🎯 增量验证目标（{target_reason}）：{test_targets}")
 
         with Span(f"Sandbox_Eval_Try{state.attempt}") as s_eval:
             success, state.error_log, updated_files = call_mcp_sandbox(
                 changed_only,
                 state.requirements,
                 workspace_dir=state.workspace_dir,
+                test_targets=test_targets,
             )
             for k, v in updated_files.items():
                 state.files[k] = v
             s_eval.set_attribute("success", success)
+            if test_targets is not None:
+                s_eval.set_attribute("test_targets_count", len(test_targets))
         trace.add_span(s_eval)
     else:
         with Span(f"Sandbox_Eval_Try{state.attempt}") as s_eval:
