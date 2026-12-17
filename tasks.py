@@ -33,6 +33,20 @@ app.conf.broker_transport_options = {
     'on_message_resume': True,
 }
 client = OpenAI(api_key=os.getenv("DEEPSEEK_API_KEY"), base_url="https://api.deepseek.com/v1")
+# 🌟 Step 8b: 多模型路由配置（可通过环境变量覆盖）
+LIGHT_MODEL = os.getenv("LLM_MODEL_LIGHT", "deepseek-flash")
+HEAVY_MODEL = os.getenv("LLM_MODEL_DEFAULT", "deepseek-flash")
+
+
+def _select_model(span_name: str) -> str:
+    """
+    按调用角色选择模型：
+    - 轻量分析/审查类（Analyzer / Reviewer）：LIGHT_MODEL
+    - 编码/规划/修复类（Planner / Coder / Tester / Fixer / Baseline_Tester）：HEAVY_MODEL
+    """
+    if span_name.startswith(("Analyzer", "Reviewer")):
+        return LIGHT_MODEL
+    return HEAVY_MODEL
 
 HOST_WORKSPACES_ROOT = os.path.expanduser("~/.coding_agent_cache/workspaces")
 
@@ -275,14 +289,17 @@ def _filter_error_log(error_log: str, baseline_sig_strs: set[str]) -> str:
     return '\n'.join(kept)
 
 
-def call_llm(system_prompt, user_content, trace, span_name):
+def call_llm(system_prompt, user_content, trace, span_name, model: str | None = None):
+    if model is None:
+        model = _select_model(span_name)
     with Span(span_name) as span:
+        span.set_attribute("model", model)
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ]
         response = client.chat.completions.create(
-            model="deepseek-flash",
+            model=model,
             messages=messages,
             temperature=0.1,
             max_tokens=4096,
