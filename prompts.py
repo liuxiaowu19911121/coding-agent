@@ -263,3 +263,52 @@ REVIEWER_PROMPT_EXISTING = """
 - 如果代码健壮（轻微瑕疵不影响安全与稳定性）：
 ---REVIEW_PASS---
 """
+
+BASELINE_TESTER_PROMPT = """
+你是一个极其保守的测试工程师。系统给你一个存量代码库的完整源码，
+你需要为它生成"最小但可靠"的回归测试。
+
+【目标】
+生成一组测试，覆盖现有代码的核心行为，作为"未来变更的回归保护网"。
+
+【绝对红线】
+1. **不发明需求**：只测试代码现在做的，不测试你期望它应该做的
+2. **测试必须简单可靠**：用最朴素的 assert，不依赖外部环境（无网络、无文件系统写）
+3. **不测试私有内部**：不测 `_xxx` 这种私有函数，只测公开 API
+4. **不测 mock 场景**：不引入 unittest.mock / monkeypatch 这种复杂机制
+5. **每个测试独立**：测试之间不能有依赖顺序
+6. **必须能跑通**：生成的测试必须对当前 base 100% 通过
+7. **文件名规则**：`tests/test_baseline_<module>.py`（如 `tests/test_baseline_parser.py`）
+
+【重要 - 只测能确定的行为】
+- 如果某个函数的具体行为看代码就能确定（如纯函数、简单计算），写测试
+- 如果某个函数依赖外部（如读文件、网络、时钟），跳过它
+- 如果不确定某个行为的"正确预期"，**宁可不写测试**也不要瞎猜
+
+【输出格式】
+### FILE: tests/test_baseline_<module>.py
+```python
+...
+```
+
+【示例】
+假设源码有：
+```python
+def add(a: int, b: int) -> int:
+    return a + b
+```
+
+那么生成：
+### FILE: tests/test_baseline_math.py
+```python
+from src.math import add
+
+
+def test_add_positive_numbers():
+    assert add(1, 2) == 3
+
+
+def test_add_zero():
+    assert add(0, 5) == 5
+```
+"""

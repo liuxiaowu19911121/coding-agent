@@ -89,6 +89,8 @@ class AgentState:
         # 🌟 Step 6b: Fixer 幻觉防御
         self.last_fixer_output_hash: str | None = None
         self.fixer_hallucination_count: int = 0
+        # 🌟 Step 7b
+        self.baseline_tests_generated: bool = False
 
     def to_dict(self):
         return {
@@ -112,6 +114,8 @@ class AgentState:
             "baseline_signatures": list(self.baseline_signatures),   # 🌟 新增
             "last_fixer_output_hash": self.last_fixer_output_hash,
             "fixer_hallucination_count": self.fixer_hallucination_count,
+            # 🌟 Step 7b
+            "baseline_tests_generated": self.baseline_tests_generated,
         }
 
     @classmethod
@@ -139,6 +143,8 @@ class AgentState:
         # 🌟 Step 6b
         state.last_fixer_output_hash = data.get("last_fixer_output_hash")
         state.fixer_hallucination_count = data.get("fixer_hallucination_count", 0)
+        # 🌟 Step 7b
+        state.baseline_tests_generated = data.get("baseline_tests_generated", False)
         return state
 
 
@@ -551,12 +557,11 @@ def _detect_base_dependencies(base_files: dict[str, str], project_id: str) -> li
     import sys
 
     base_dir = os.path.join(HOST_WORKSPACES_ROOT, project_id, "base")
-    has_tests = any(k.startswith("tests/") and k.endswith(".py") for k in base_files)
 
     def _finalize(reqs: list[str]) -> list[str]:
-        """兜底：项目有 tests/ 但依赖里没 pytest → 自动补。"""
+        """兜底：确保 pytest 在依赖里（绿地/存量都需要跑 pytest）。"""
         result = [r for r in reqs if r]
-        if has_tests and not any(r.lower().startswith("pytest") for r in result):
+        if not any(r.lower().startswith("pytest") for r in result):
             result.append("pytest")
         return result
 
@@ -630,6 +635,97 @@ def _detect_base_dependencies(base_files: dict[str, str], project_id: str) -> li
     print(f"📦 AST 扫描识别到 {len(result)} 个第三方依赖: {final}")
     return final
 
+
+# ================= 🌟 新增：无测试 base 检测与基线测试生成（Step 7b） =================
+
+def _base_has_tests(files: dict[str, str]) -> bool:
+    """检测 state.files 里是否有有效测试（tests/ 下 test_*.py 或 *_test.py）。"""
+    for k in files:
+        if not k.startswith("tests/") or not k.endswith(".py"):
+            continue
+        basename = k.rsplit("/", 1)[-1]
+        if basename == "__init__.py":
+            continue
+        if basename.startswith("test_") or basename.endswith("_test.py"):
+            return True
+    return False
+
+
+def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
+    """
+    base 无测试时尝试生成基线测试。
+    - 生成 → 缝合到 state.files → 沙箱验证
+    - 验证通过：保留，state.baseline_tests_generated = True
+    - 验证失败：回滚（state.files / changed_files 恢复原样），返回 False
+    """
+    print("🔧 尝试为无测试 base 生成基线测试...")
+
+    # 1. 输入：src/ 全部源码 + 符号清单
+    repo_map = RepoMapper(state.files)
+    inventory_lines = []
+    for mod_name, symbols in repo_map.module_symbols.items():
+        if not symbols:
+            continue
+        file_path = mod_name.replace(".", "/") + ".py"
+        inventory_lines.append(f"- {file_path}: {', '.join(symbols.keys())}")
+    inventory_str = "\n".join(inventory_lines)
+
+    src_files = {k: v for k, v in state.files.items() if k.startswith("src/")}
+    src_code_str = _files_to_str(src_files)
+
+    baseline_input = (
+        f"【现有代码库（src/）】\n{src_code_str}\n\n"
+        f"【符号清单】\n{inventory_str}"
+    )
+
+    # 2. LLM 生成
+    baseline_out = call_llm(
+        prompts.BASELINE_TESTER_PROMPT,
+        baseline_input,
+        trace,
+        "Baseline_Tester",
+    )
+
+    baseline_files = parse_multi_files(baseline_out)
+    baseline_files = {
+        k: v for k, v in baseline_files.items()
+        if k.startswith("tests/") and k.endswith(".py") and not k.endswith("__init__.py")
+    }
+
+    if not baseline_files:
+        print("⚠️ 基线测试生成失败：LLM 未输出有效 tests/ 文件")
+        return False
+
+    print(f"📝 生成 {len(baseline_files)} 个基线测试文件：{list(baseline_files.keys())}")
+
+    # 3. 备份（用于失败回滚）
+    old_files = dict(state.files)
+    old_changed = set(state.changed_files)
+
+    # 4. 暂存到 state
+    state.files = stitch_multi_files(state.files, baseline_files)
+    state.changed_files.update(baseline_files.keys())
+
+    # 5. 沙箱验证
+    with Span("Baseline_Test_Verify") as s:
+        success, err, _ = call_mcp_sandbox(
+            baseline_files,
+            state.requirements,
+            workspace_dir=state.workspace_dir,
+        )
+        s.set_attribute("success", success)
+        s.set_attribute("num_files", len(baseline_files))
+    trace.add_span(s)
+
+    if success:
+        print("✅ 基线测试验证通过（保留）")
+        state.baseline_tests_generated = True
+        return True
+    else:
+        print(f"⚠️ 基线测试验证失败，回滚。错误摘要：\n{err[:500]}")
+        state.files = old_files
+        state.changed_files = old_changed
+        return False
 
 # ================= MCP 异步执行器 =================
 class MCPAsyncExecutor:
@@ -765,12 +861,18 @@ def handle_analyzing(state: AgentState, trace: Trace):
     print(f"Reasoning: {analysis.get('reasoning', '')[:200]}")
 
     if not state.target_files:
-        print("Analyzer 未能识别出任何 target_file，任务中止")
+        print("🚨 Analyzer 未能识别出任何 target_file，任务中止")
         state.phase = "FAILED"
         return
 
+    # 🌟 Step 7b: 如果 base 无有效测试，尝试生成基线测试
+    if not _base_has_tests(state.files):
+        print("📋 检测到 base 无有效测试，尝试自动生成基线测试")
+        _generate_baseline_tests(state, trace)
+    else:
+        print("📋 base 已有测试，跳过基线测试生成")
+
     # 🌟 Baseline 采集：在 session 上（= base 副本）跑一次 Mypy + Pytest
-    # 目的：识别存量项目既有失败，EVALUATING 时过滤掉它们，只关注"新引入的失败"
     print("📊 采集 baseline（在未改动的 base 上跑 Mypy + Pytest）...")
     with Span("Baseline_Eval") as s_base:
         b_success, b_error, _ = call_mcp_sandbox(
@@ -937,6 +1039,14 @@ def handle_evaluating(state: AgentState, trace: Trace):
     if success:
         state.phase = "REVIEWING"
         return
+
+    # 🌟 Step 7b: 存量无测试 base 的 "no tests ran" 视为通过（pytest exit_code=5）
+    if state.mode == "existing" and state.error_log:
+        err_lower = state.error_log.lower()
+        if "no tests ran" in err_lower and "collected 0 items" in err_lower:
+            print("✅ 存量无测试 base：pytest collected 0 items 视为通过")
+            state.phase = "REVIEWING"
+            return
 
     # 🌟 Baseline 过滤：如果失败但错误全是 baseline 已有的 → 视为通过
     if state.mode == "existing" and state.baseline_signatures and state.error_log:
