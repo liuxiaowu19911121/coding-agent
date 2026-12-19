@@ -113,6 +113,8 @@ class AgentState:
         self.fixer_hallucination_count: int = 0
         # 🌟 Step 7b
         self.baseline_tests_generated: bool = False
+        # 🌟 Step 9a: Checkpoint CAS 版本号（旧数据缺省 0）
+        self.version: int = 0
 
     def to_dict(self):
         return {
@@ -142,6 +144,8 @@ class AgentState:
             "persist": self.persist,
             "base_hash": self.base_hash,
             "committed": self.committed,
+            # 🌟 Step 9a: CAS version
+            "version": self.version,
         }
 
     @classmethod
@@ -175,6 +179,8 @@ class AgentState:
         state.persist = data.get("persist", False)
         state.base_hash = data.get("base_hash")
         state.committed = data.get("committed", False)
+        # 🌟 Step 9a: CAS version
+        state.version = int(data.get("version", 0))
         return state
 
 
@@ -1955,130 +1961,101 @@ def handle_fixing(state: AgentState, trace: Trace):
 # ================= Celery 任务入口 =================
 redis_client = redis.Redis(host='localhost', port=6379, db=1, decode_responses=True)
 
+from locks import LockTimeoutError, RedisProjectLock
+from idempotency import (
+    check_idempotency,
+    compute_idempotency_key,
+    get_task_result,
+    keep_idempotency,
+    register_idempotency,
+    release_idempotency,
+    save_task_result,
+)
+
 
 @app.task(bind=True, max_retries=3)
 def run_agent_task(
     self,
     requirement: str,
     project_id: str | None = None,
-    persist: bool = False,              # 🌟 Step 8a
+    persist: bool = False,
+    executor_name: str | None = None,   # 🌟 Step 9a
+    force_rerun: bool = False,          # 🌟 Step 9a
 ):
+    """控制面任务入口（瘦身版）：
+    - 幂等检查 → 项目锁 → 路由 Executor → 执行 → 结果落盘
+    - 具体执行逻辑全部在 Executor 内（NativePipelineExecutor 等）
     """
-    存量模式：传 project_id（如 "project_study"）。
-       - session 目录由 task_id 生成：<project_id>/<task_id>
-       - 状态机入口为 ANALYZING
-    绿地模式：project_id=None，与原有行为完全一致。
-    """
-    trace = Trace(task_id=self.request.id)
     task_id = self.request.id
+    mode = "existing" if project_id else "greenfield"
 
-    redis_key = f"agent_state:{task_id}"
-    cached_state = redis_client.get(redis_key)
+    # 延迟 import：避免 tasks <-> executors 循环
+    from executors import select_executor
+    from executors.base import Budget, TaskContext
 
-    if cached_state:
-        print(f"\n[Worker] 发现历史断点记录，正在恢复任务状态...")
-        state = AgentState.from_dict(json.loads(cached_state))
-        if state.phase in ["SUCCESS", "FAILED"]:
-            return {"status": state.phase, "files": state.files}
-    else:
-        print(f"\n[Worker] 开始处理任务: {task_id}")
-        mode = "existing" if project_id else "greenfield"
-        workspace_dir = f"{project_id}/{task_id}" if project_id else None
-        state = AgentState(
-            requirement,
-            mode=mode,
-            workspace_dir=workspace_dir,
-            persist=persist,            # 🌟 Step 8a
-        )
+    ctx = TaskContext(
+        task_id=task_id,
+        requirement=requirement,
+        mode=mode,
+        project_id=project_id,
+        workspace_dir=f"{project_id}/{task_id}" if project_id else None,
+        persist=persist,
+        budget=Budget.from_env(),
+    )
 
-        if mode == "existing":
+    idem_key = compute_idempotency_key(requirement, project_id, mode)
+
+    # ── 幂等检查 ────────────────────────────────────────────────
+    if not force_rerun:
+        existing_task_id = check_idempotency(redis_client, idem_key)
+        if existing_task_id and existing_task_id != task_id:
+            print(f"♻️ 幂等命中：已有任务 {existing_task_id} 在执行或已完成")
+            cached_result = get_task_result(redis_client, existing_task_id)
+            if cached_result is not None:
+                return cached_result
+            return {"status": "PENDING", "task_id": existing_task_id}
+
+    # ── 项目级分布式锁（仅 existing 模式）────────────────────────
+    lock = RedisProjectLock(redis_client, project_id) if project_id else None
+
+    try:
+        if lock:
             try:
-                base_files = load_base_files(project_id)
-                if not base_files:
-                    print(f"🚨 base 目录为空: {project_id}/base")
-                    err = f"base 目录 {project_id}/base 为空或不存在"
-                    _export_trace(trace, state, "FAILED", task_id, extra={"error": err})
-                    return {"status": "FAILED", "error": err}
-                state.files = base_files
-                state.original_files = dict(base_files)   # 🌟 保存 base 快照（diff 基准）
-                state.base_hash = _compute_files_hash(base_files)  # 🌟 Step 8a: 乐观锁基准
-                # 🌟 Step 6c: 自动识别 base 的第三方依赖
-                state.requirements = _detect_base_dependencies(base_files, project_id)
-                print(
-                    f"📚 已从 base 加载 {len(base_files)} 个文件"
-                    f"（已保存 base 快照，requirements={state.requirements}）"
-                )
-            except RuntimeError as e:
-                print(f"🚨 {e}")
-                _export_trace(trace, state, "FAILED", task_id, extra={"error": str(e)})
+                lock.acquire()
+            except LockTimeoutError as e:
+                print(f"🚨 获取项目锁失败: {e}")
                 return {"status": "FAILED", "error": str(e)}
 
-    while state.phase not in ["SUCCESS", "FAILED"]:
-        redis_client.set(redis_key, json.dumps(state.to_dict(), ensure_ascii=False))
+        if not force_rerun:
+            register_idempotency(redis_client, idem_key, task_id, ttl=3600)
 
-        if state.phase == "ANALYZING":
-            handle_analyzing(state, trace)
-        elif state.phase == "PLANNING":
-            handle_planning(state, trace)
-        elif state.phase == "EVALUATING":
-            handle_evaluating(state, trace)
-        elif state.phase == "REVIEWING":
-            handle_reviewing(state, trace)
-        elif state.phase == "FIXING":
-            handle_fixing(state, trace)
-        else:
-            print(f"未知状态: {state.phase}")
-            state.phase = "FAILED"
+        executor = select_executor(executor_name, redis_client)
+        print(f"\n[Worker] 执行器: {executor.name} | task_id: {task_id}")
 
-    if state.phase == "SUCCESS":
-        redis_client.delete(redis_key)
-        patch_str = _build_final_patch(state)
+        result = executor.run(ctx)
 
-        # 🌟 Step 8a: persist=True 时把结果写回 base
-        committed = False
-        commit_error = ""
-        if state.mode == "existing" and state.persist:
-            committed, commit_msg = _commit_state_to_base(state, task_id)
-            if committed:
-                print(f"💾 已持久化到 base: {commit_msg}")
-            else:
-                commit_error = commit_msg
-                print(f"⚠️ 持久化到 base 失败: {commit_msg}")
-
-        # 🌟 Session 清理策略：
-        #   - 非持久化模式：SUCCESS 即清理
-        #   - 持久化模式：提交成功才清理；失败则保留供排查
-        should_clean_session = (
-            state.mode == "existing"
-            and state.workspace_dir
-            and (not state.persist or committed)
-        )
-        if should_clean_session:
-            session_dir = os.path.join(HOST_WORKSPACES_ROOT, state.workspace_dir)
-            try:
-                import shutil as _shutil
-                _shutil.rmtree(session_dir, ignore_errors=True)
-                print(f"🧹 已清理 session: {session_dir}")
-            except Exception as e:
-                print(f"⚠️ session 清理失败: {e}")
-
-        trace.print_report()
-        result = {
-            "status": "SUCCESS",
-            "files": state.files,
-            "patch": patch_str,
-            "committed": committed,
+        # 结果存储（供幂等重放）
+        task_result = {
+            "status": result.status,
+            "files": result.files,
+            "patch": result.patch,
+            "committed": result.committed,
         }
-        if commit_error:
-            result["commit_error"] = commit_error
-        _export_trace(trace, state, "SUCCESS", task_id, extra={
-            "committed": committed,
-            "commit_error": commit_error,
-            "patch_length": len(patch_str or ""),
-        })
-        return result
-    else:
-        trace.print_report()
-        result = {"status": "FAILED", "error": f"在状态 {state.phase} 时任务失败或熔断"}
-        _export_trace(trace, state, "FAILED", task_id, extra=result)
-        return result
+        if result.error:
+            task_result["error"] = result.error
+        if result.metadata.get("commit_error"):
+            task_result["commit_error"] = result.metadata["commit_error"]
+
+        save_task_result(redis_client, task_id, task_result, ttl=3600)
+
+        # 幂等键处理：成功保留，失败释放（允许重试）
+        if result.status == "SUCCESS":
+            keep_idempotency(redis_client, idem_key, ttl=3600)
+        else:
+            release_idempotency(redis_client, idem_key)
+
+        return task_result
+
+    finally:
+        if lock:
+            lock.release()
