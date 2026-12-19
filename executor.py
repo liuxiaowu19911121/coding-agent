@@ -9,6 +9,13 @@ import ast
 import builtins
 import shlex
 from warm_pool import init_pool, get_pool
+from security import (
+    PathTraversalError,
+    chmod_world_writable_safe,
+    safe_join_under,
+    validate_relative_paths,
+    validate_workspace_dir,
+)
 
 IMAGE_NAME = "agent-sandbox-base:v2"
 GLOBAL_CACHE_DIR = os.path.expanduser("~/.coding_agent_cache/global_wheels")
@@ -17,20 +24,51 @@ os.makedirs(GLOBAL_CACHE_DIR, exist_ok=True)
 CONTAINER_WORKSPACES_ROOT = "/host_workspaces"
 HOST_WORKSPACES_ROOT = os.path.expanduser("~/.coding_agent_cache/workspaces")
 
+# 🌟 9b: 输出截断（防日志炸弹）
+MAX_OUTPUT_CHARS = int(os.getenv("SANDBOX_MAX_OUTPUT_CHARS", "200000"))
+
+
+def _decode_and_truncate(output: bytes, max_chars: int = MAX_OUTPUT_CHARS) -> str:
+    text = (output or b"").decode("utf-8", errors="replace")
+    if len(text) <= max_chars:
+        return text
+    half = max_chars // 2
+    return (
+        text[:half]
+        + f"\n... [Infra] 输出被截断（总 {len(text)} 字符，保留首尾各 {half} 字符）...\n"
+        + text[-half:]
+    )
+
+
+def _exec_with_timeout(
+    container,
+    cmd: str,
+    workdir: str | None = None,
+    user: str = "nobody",
+    timeout_sec: int = 60,
+) -> tuple[int, str]:
+    """用 timeout 命令包装强制超时，返回 (exit_code, decoded_truncated_output)。
+
+    timeout -k 5 先发 SIGTERM，5 秒后仍存活再 SIGKILL。
+    exit_code: 124 = TERM 超时 / 137 = KILL 兜底。
+    """
+    if timeout_sec <= 0:
+        timeout_sec = 60
+    wrapped = f"timeout -k 5 {int(timeout_sec)} sh -c {shlex.quote(cmd)}"
+    kwargs = {"user": user, "demux": False}
+    if workdir:
+        kwargs["workdir"] = workdir
+    res = container.exec_run(cmd=wrapped, **kwargs)
+    code = res.exit_code if res.exit_code is not None else -1
+    raw = getattr(res, "output", b"") or b""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", errors="replace")
+    if code in (124, 137):
+        raw += f"\n[Infra] 命令超时 (> {timeout_sec}s)，已强制终止。".encode()
+    return code, _decode_and_truncate(raw)
+
 
 # ================= 🌟 存量模式 session 初始化（纯 host 侧） =================
-def _chmod_world_writable(root_dir: str):
-    """递归设目录 777、文件 666，保证容器内 nobody 能读写"""
-    for root, dirs, files in os.walk(root_dir):
-        try:
-            os.chmod(root, 0o777)
-        except OSError:
-            pass
-        for f in files:
-            try:
-                os.chmod(os.path.join(root, f), 0o666)
-            except OSError:
-                pass
 
 def _is_session_valid(host_session: str) -> bool:
     """session 目录里至少要有一个 .py 文件（排除缓存目录）"""
@@ -43,10 +81,8 @@ def _is_session_valid(host_session: str) -> bool:
     return False
 
 def _prepare_session_host(workspace_dir: str) -> tuple[str, str]:
-    parts = workspace_dir.strip("/").split("/")
-    if len(parts) != 2:
-        raise RuntimeError(f"workspace_dir 必须形如 'project_id/session_id'，收到: {workspace_dir!r}")
-    project_id, session_id = parts
+    # 🌟 9b: 用 security 模块做 workspace_dir 校验（拒绝 .. / 绝对路径 / 非法段）
+    project_id, session_id = validate_workspace_dir(workspace_dir)
 
     host_base = os.path.join(HOST_WORKSPACES_ROOT, project_id, "base")
     host_session = os.path.join(HOST_WORKSPACES_ROOT, project_id, session_id)
@@ -61,14 +97,14 @@ def _prepare_session_host(workspace_dir: str) -> tuple[str, str]:
     if os.path.isdir(host_session):
         if _is_session_valid(host_session):
             return host_session, container_workdir
-        # 🌟 关键：目录存在但无 .py → 拒绝静默复用，让用户/系统显式清理
         raise RuntimeError(
             f"session 目录 {host_session} 存在但无 .py 文件（可能是上次失败残留）。\n"
             f"请手动清理后重试：chmod -R u+rwX {host_session} && rm -rf {host_session}"
         )
 
-    shutil.copytree(host_base, host_session)
-    _chmod_world_writable(host_session)
+    # 🌟 9b: symlinks=True 保留 symlink，不解引用到 host 外部
+    shutil.copytree(host_base, host_session, symlinks=True)
+    chmod_world_writable_safe(host_session)   # 🌟 9b: 跳过 symlink
     print(f"📁 首次创建 session（host 侧）：{session_id}")
     return host_session, container_workdir
 
@@ -83,6 +119,12 @@ def run_test(
         files = {}
     if requirements is None:
         requirements = []
+
+    # 🌟 9b: 零信任——无论上游怎么过滤，先校验文件路径
+    try:
+        validate_relative_paths(files)
+    except PathTraversalError as e:
+        return False, f"拒绝执行：非法文件路径 {e}", files
 
     deps_dir = tempfile.mkdtemp()
     container = None
@@ -105,20 +147,35 @@ def run_test(
 
             import docker
             client = docker.from_env()
+            # 🌟 9b: 列表形式避免 shell 注入 + 超时保护
             download_cmd = (
-                f"pip download {' '.join(requirements)} -d /deps "
-                f"-i https://mirrors.aliyun.com/pypi/simple/"
+                ["pip", "download", *requirements,
+                 "-d", "/deps", "-i", "https://mirrors.aliyun.com/pypi/simple/"]
             )
+            dep_container = None
             try:
-                client.containers.run(
+                dep_container = client.containers.create(
                     image="python:3.10-slim",
                     command=download_cmd,
                     volumes={GLOBAL_CACHE_DIR: {'bind': '/deps', 'mode': 'rw'}},
-                    remove=True,
                     network_mode="bridge",
                 )
-            except docker.errors.ContainerError as e:
-                return False, f"依赖包下载失败: {str(e)}", updated_files
+                dep_container.start()
+                try:
+                    wait_res = dep_container.wait(timeout=180)
+                except Exception as e:
+                    return False, f"依赖包下载超时/异常: {e}", updated_files
+                if wait_res.get("StatusCode", 1) != 0:
+                    logs = dep_container.logs().decode("utf-8", errors="replace")
+                    return False, f"依赖包下载失败 (exit={wait_res.get('StatusCode')}):\n{logs[-2000:]}", updated_files
+            except Exception as e:
+                return False, f"依赖包下载失败: {e}", updated_files
+            finally:
+                if dep_container is not None:
+                    try:
+                        dep_container.remove(force=True)
+                    except Exception:
+                        pass
 
             for file in os.listdir(GLOBAL_CACHE_DIR):
                 src = os.path.join(GLOBAL_CACHE_DIR, file)
@@ -132,12 +189,13 @@ def run_test(
         print(f"⏱️ 从预热池获取容器耗时: {int((time.time() - t1)*1000)} ms")
 
         # 清理容器内临时区（绿地残留），不动 /host_workspaces
-        container.exec_run("find /workspace -mindepth 1 -delete", user="root")
-        container.exec_run("rm -rf /tmp/wheels && mkdir -p /tmp/wheels", user="root")
-        container.exec_run(
-            "mkdir -p /workspace && chmod 777 /workspace /tmp/wheels",
-            user="root",
-        )
+        # 🌟 9b: 清理命令走 timeout 包装
+        _exec_with_timeout(container, "find /workspace -mindepth 1 -delete",
+                           user="root", timeout_sec=30)
+        _exec_with_timeout(container, "rm -rf /tmp/wheels && mkdir -p /tmp/wheels",
+                           user="root", timeout_sec=30)
+        _exec_with_timeout(container, "mkdir -p /workspace && chmod 777 /workspace /tmp/wheels",
+                           user="root", timeout_sec=30)
 
         # 🌟 决定 workdir + 注入文件
         if is_existing_mode:
@@ -150,13 +208,14 @@ def run_test(
             print(f"📥 存量模式：host 侧写入 {len(to_inject)} 个变更文件")
             for rel_path, content in to_inject.items():
                 rel_clean = rel_path.lstrip("/")
-                full_path = os.path.join(host_session_dir, rel_clean)
+                # 🌟 9b: safe_join_under 双保险（拒绝 .. / symlink 逃逸）
+                full_path = safe_join_under(host_session_dir, rel_clean)
                 os.makedirs(os.path.dirname(full_path), exist_ok=True)
                 with open(full_path, 'w', encoding='utf-8') as f:
                     f.write(content)
                 os.chmod(full_path, 0o666)
-            # 重新扫一遍权限（新创建的子目录也要 777）
-            _chmod_world_writable(host_session_dir)
+            # 🌟 9b: 跳过 symlink 的 chmod
+            chmod_world_writable_safe(host_session_dir)
         else:
             # ── 绿地模式（保持原逻辑）────────────────────
             container_workdir = "/workspace"
@@ -190,12 +249,15 @@ def run_test(
             dep_stream.seek(0)
             container.exec_run("mkdir -p /tmp/wheels && chmod 777 /tmp/wheels", user="root")
             container.put_archive('/tmp/wheels', dep_stream)
-            install_res = container.exec_run(
-                cmd=f"pip install --no-index --find-links=/tmp/wheels {' '.join(requirements)} -q",
-                user="root",
+            _dep_cmd = (
+                "pip install --no-index --find-links=/tmp/wheels "
+                + " ".join(shlex.quote(r) for r in requirements) + " -q"
             )
-            if install_res.exit_code != 0:
-                return False, f"离线依赖安装失败:\n{install_res.output.decode('utf-8')}", updated_files
+            inst_code, inst_out = _exec_with_timeout(
+                container, _dep_cmd, user="root", timeout_sec=120
+            )
+            if inst_code != 0:
+                return False, f"离线依赖安装失败:\n{inst_out}", updated_files
 
         # ================= 阶段三：静态检查 =================
         print("🔍 正在执行静态质量门禁 (Ruff + Mypy)...")
@@ -233,7 +295,10 @@ def run_test(
         else:
             ruff_cmd = "ruff check --no-cache --fix --unsafe-fixes ."
 
-        ruff_res = container.exec_run(cmd=ruff_cmd, workdir=container_workdir, user="nobody")
+        ruff_code, ruff_out = _exec_with_timeout(
+            container, ruff_cmd, workdir=container_workdir,
+            user="nobody", timeout_sec=60,
+        )
 
         # 🌟 同步文件回传
         print("📥 正在从沙箱同步 Ruff 修复后的代码...")
@@ -241,7 +306,11 @@ def run_test(
             # 存量模式：host 侧直接读（ruff --fix 已改 host 上的文件）
             for k in changed_keys:
                 rel_clean = k.lstrip("/")
-                full = os.path.join(host_session_dir, rel_clean)
+                # 🌟 9b: 回读路径同样走安全校验
+                try:
+                    full = safe_join_under(host_session_dir, rel_clean)
+                except PathTraversalError:
+                    continue
                 if os.path.isfile(full):
                     try:
                         with open(full, 'r', encoding='utf-8', errors='replace') as f:
@@ -276,23 +345,23 @@ def run_test(
             except Exception as e:
                 print(f"⚠️ 拉取沙箱文件失败: {e}")
 
-        if ruff_res.exit_code != 0:
-            return False, f"[静态检查失败 - Ruff]\n{ruff_res.output.decode('utf-8')}", updated_files
+        if ruff_code != 0:
+            return False, f"[静态检查失败 - Ruff]\n{ruff_out}", updated_files
 
         # Mypy
         print("🔍 正在执行类型检查 (Mypy)...")
-        mypy_res = container.exec_run(
-            cmd=(
-                f"env PYTHONDONTWRITEBYTECODE=1 MYPYPATH={container_workdir} mypy "
-                f"--cache-dir=/tmp/mypy_cache "             # 🌟 缓存挪到 /tmp
-                f"--ignore-missing-imports --explicit-package-bases "
-                f"--disable-error-code=misc --warn-unused-ignores ."
-            ),
-            workdir=container_workdir,
-            user="nobody",
+        mypy_cmd = (
+            f"env PYTHONDONTWRITEBYTECODE=1 MYPYPATH={container_workdir} mypy "
+            f"--cache-dir=/tmp/mypy_cache "
+            f"--ignore-missing-imports --explicit-package-bases "
+            f"--disable-error-code=misc --warn-unused-ignores ."
         )
-        if mypy_res.exit_code != 0:
-            return False, f"[静态检查失败 - Mypy]\n{mypy_res.output.decode('utf-8')}", updated_files
+        mypy_code, mypy_out = _exec_with_timeout(
+            container, mypy_cmd, workdir=container_workdir,
+            user="nobody", timeout_sec=120,
+        )
+        if mypy_code != 0:
+            return False, f"[静态检查失败 - Mypy]\n{mypy_out}", updated_files
 
         # ================= 阶段四：执行测试 =================
         safe_targets: list[str] = []
@@ -320,13 +389,12 @@ def run_test(
             )
             print("⚙️ 正在执行全量 pytest...")
 
-        exec_result = container.exec_run(
-            cmd=pytest_cmd,
-            workdir=container_workdir,
-            user="nobody",
+        pytest_code, pytest_out = _exec_with_timeout(
+            container, pytest_cmd, workdir=container_workdir,
+            user="nobody", timeout_sec=timeout,
         )
         print(f"⏱️ 流水线执行总耗时: {int((time.time() - t1)*1000)} ms")
-        return exec_result.exit_code == 0, exec_result.output.decode('utf-8'), updated_files
+        return pytest_code == 0, pytest_out, updated_files
 
     except Exception as e:
         return False, f"沙箱执行异常: {str(e)}", updated_files
