@@ -97,21 +97,24 @@ class WarmPoolManager:
         )
         container.start()
         # 初始化 workspace/tmp 权限（/tmp 是 tmpfs，需要显式 777）
+        # 🌟 9b-fix2: /workspace 由 runc 以 nobody 身份创建，归 nobody 所有，
+        # nobody 天然 rwx，无需 chmod；cap_drop=ALL 下 root 无 CAP_FOWNER，
+        # chmod nobody 的目录会 Operation not permitted。
+        # 只初始化 root 自己拥有的 /tmp/wheels 与 tmpfs 的 /tmp。
         container.exec_run(
-            "timeout 10 sh -c "
-            "'mkdir -p /workspace /tmp/wheels && "
-            "chmod 777 /workspace /tmp/wheels /tmp'",
+            ["timeout", "10", "sh", "-c",
+             "mkdir -p /workspace /var/tmp/wheels && "
+             "chmod 1777 /tmp && chmod 777 /var/tmp/wheels"],
             user="root",
         )
         return container
 
     def _is_healthy(self, container) -> bool:
-        """容器健康检查：running 状态 + 一次小 exec 探测。"""
         try:
             container.reload()
             if container.status != "running":
                 return False
-            res = container.exec_run("timeout 3 true", user="nobody")
+            res = container.exec_run(["timeout", "3", "true"], user="nobody")
             return res.exit_code == 0
         except Exception:
             return False
@@ -144,8 +147,23 @@ class WarmPoolManager:
             return
         try:
             # 🌟 9b: 完整清理——/workspace 与 /tmp 全清（/tmp 是 tmpfs，重挂更干净）
-            container.exec_run("timeout 10 sh -c 'find /workspace -mindepth 1 -delete'", user="root")
-            container.exec_run("timeout 10 sh -c 'find /tmp -mindepth 1 -delete'", user="root")
+            # /workspace 归 nobody，必须以 nobody 清理（root 无 CAP_DAC_OVERRIDE 删不掉）
+            # /workspace 归 nobody，以 nobody 清理
+            container.exec_run(
+                ["timeout", "10", "sh", "-c", "find /workspace -mindepth 1 -delete"],
+                user="nobody",
+            )
+            # /var/tmp/wheels 归 root，只清内容保留目录（overlayfs，put_archive 可访问）
+            container.exec_run(
+                ["timeout", "10", "sh", "-c",
+                 "find /var/tmp/wheels -mindepth 1 -delete"],
+                user="root",
+            )
+            # /tmp 是 tmpfs，全清（nobody 属主）
+            container.exec_run(
+                ["timeout", "10", "sh", "-c", "find /tmp -mindepth 1 -delete"],
+                user="nobody",
+            )
 
             # 🌟 9b: 复用计数，达上限销毁重建
             cid = container.id

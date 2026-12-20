@@ -46,26 +46,92 @@ def _exec_with_timeout(
     workdir: str | None = None,
     user: str = "nobody",
     timeout_sec: int = 60,
+    raise_on_error: bool = False,
 ) -> tuple[int, str]:
-    """用 timeout 命令包装强制超时，返回 (exit_code, decoded_truncated_output)。
+    """用 timeout 命令包装强制超时。
 
-    timeout -k 5 先发 SIGTERM，5 秒后仍存活再 SIGKILL。
-    exit_code: 124 = TERM 超时 / 137 = KILL 兜底。
+    关键点：
+    - argv list 传给 docker，绕开 docker-py 对 str cmd 的 shlex.split 歧义
+      （9b 的 str 写法在 docker-py 7.x 上会导致 timeout 包装的整条命令没执行）
+    - timeout 不可用时降级为 sh -c
+    - raise_on_error=True 时 exit != 0 显式抛 RuntimeError（不再静默吞）
     """
     if timeout_sec <= 0:
         timeout_sec = 60
-    wrapped = f"timeout -k 5 {int(timeout_sec)} sh -c {shlex.quote(cmd)}"
+
     kwargs = {"user": user, "demux": False}
     if workdir:
         kwargs["workdir"] = workdir
+
+    def _decode(raw):
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8", errors="replace")
+        return _decode_and_truncate(raw or b"")
+
+    # 1) argv list 形式，docker-py 不会做 shlex.split，直接传给 docker daemon
+    wrapped = [
+        "timeout", "-k", "5", str(int(timeout_sec)),
+        "sh", "-c", cmd,
+    ]
     res = container.exec_run(cmd=wrapped, **kwargs)
     code = res.exit_code if res.exit_code is not None else -1
     raw = getattr(res, "output", b"") or b""
     if isinstance(raw, str):
         raw = raw.encode("utf-8", errors="replace")
-    if code in (124, 137):
+
+    # 🌟 临时诊断 print（生产可注释掉）
+    #print(f"🔧 exec exit={code} cmd={cmd[:80]!r} "
+    #      f"out={(raw or b'')[:100]!r}", flush=True)
+
+    # 2) timeout 不可用 → 降级无超时
+    if code == 127 or b"timeout: not found" in raw:
+        print(f"⚠️ 容器内 timeout 不可用，降级为无超时执行: cmd={cmd[:100]!r}")
+        res = container.exec_run(cmd=["sh", "-c", cmd], **kwargs)
+        code = res.exit_code if res.exit_code is not None else -1
+        raw = getattr(res, "output", b"") or b""
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8", errors="replace")
+    elif code in (124, 137):
         raw += f"\n[Infra] 命令超时 (> {timeout_sec}s)，已强制终止。".encode()
-    return code, _decode_and_truncate(raw)
+
+    decoded = _decode(raw)
+    if raise_on_error and code != 0:
+        raise RuntimeError(
+            f"exec 失败 (exit={code}): cmd={cmd[:200]!r}\n{decoded[:500]}"
+        )
+    return code, decoded
+
+
+def _prepare_container_fs(container):
+    # 1. 清 /workspace
+    _exec_with_timeout(
+        container, "find /workspace -mindepth 1 -delete",
+        user="nobody", timeout_sec=30, raise_on_error=False,
+    )
+    # 2. 幂等创建 /var/tmp/wheels（overlayfs，docker put_archive 可访问）
+    mk_code, mk_out = _exec_with_timeout(
+        container, "mkdir -p /var/tmp/wheels && chmod 777 /var/tmp/wheels",
+        user="root", timeout_sec=30, raise_on_error=False,
+    )
+    if mk_code != 0:
+        raise RuntimeError(
+            f"容器准备失败: mkdir /var/tmp/wheels exit={mk_code}: {mk_out[:300]}"
+        )
+    # 3. 清空 /var/tmp/wheels 内容
+    _exec_with_timeout(
+        container, "find /var/tmp/wheels -mindepth 1 -delete",
+        user="root", timeout_sec=30, raise_on_error=False,
+    )
+    # 4. 校验可写
+    probe_code, probe_out = _exec_with_timeout(
+        container,
+        "test -d /var/tmp/wheels && touch /var/tmp/wheels/.probe && rm -f /var/tmp/wheels/.probe",
+        user="root", timeout_sec=10, raise_on_error=False,
+    )
+    if probe_code != 0:
+        raise RuntimeError(
+            f"容器准备失败: /var/tmp/wheels 不可写 exit={probe_code}: {probe_out[:300]}"
+        )
 
 
 # ================= 🌟 存量模式 session 初始化（纯 host 侧） =================
@@ -188,14 +254,8 @@ def run_test(
         container = pool.acquire()
         print(f"⏱️ 从预热池获取容器耗时: {int((time.time() - t1)*1000)} ms")
 
-        # 清理容器内临时区（绿地残留），不动 /host_workspaces
-        # 🌟 9b: 清理命令走 timeout 包装
-        _exec_with_timeout(container, "find /workspace -mindepth 1 -delete",
-                           user="root", timeout_sec=30)
-        _exec_with_timeout(container, "rm -rf /tmp/wheels && mkdir -p /tmp/wheels",
-                           user="root", timeout_sec=30)
-        _exec_with_timeout(container, "mkdir -p /workspace && chmod 777 /workspace /tmp/wheels",
-                           user="root", timeout_sec=30)
+        # 🌟 统一容器文件系统准备
+        _prepare_container_fs(container)
 
         # 🌟 决定 workdir + 注入文件
         if is_existing_mode:
@@ -247,10 +307,27 @@ def run_test(
                     if os.path.isfile(filepath):
                         tar.add(filepath, arcname=file)
             dep_stream.seek(0)
-            container.exec_run("mkdir -p /tmp/wheels && chmod 777 /tmp/wheels", user="root")
-            container.put_archive('/tmp/wheels', dep_stream)
+            # 校验 /var/tmp/wheels 存在（overlayfs 可 put_archive）
+            mk = container.exec_run(["mkdir", "-p", "/var/tmp/wheels"], user="root")
+            if mk.exit_code != 0:
+                out = (mk.output or b"").decode("utf-8", errors="replace")[:300]
+                return False, (
+                    f"沙箱准备失败: mkdir /var/tmp/wheels exit={mk.exit_code}: {out}"
+                ), updated_files
+            ck = container.exec_run(
+                ["sh", "-c", "test -d /var/tmp/wheels"],
+                user="root",
+            )
+            if ck.exit_code != 0:
+                return False, (
+                    f"沙箱准备失败: /var/tmp/wheels 不存在 exit={ck.exit_code}"
+                ), updated_files
+            #print(f"📦 依赖注入: 准备 put_archive 到 /var/tmp/wheels，"
+            #      f"files={os.listdir(deps_dir)}", flush=True)
+            container.put_archive('/var/tmp/wheels', dep_stream)
+            print(f"✅ put_archive 成功", flush=True)
             _dep_cmd = (
-                "pip install --no-index --find-links=/tmp/wheels "
+                "pip install --no-index --find-links=/var/tmp/wheels "
                 + " ".join(shlex.quote(r) for r in requirements) + " -q"
             )
             inst_code, inst_out = _exec_with_timeout(

@@ -133,8 +133,11 @@ def test_exec_with_timeout_wrapping():
     code, out = _exec_with_timeout(c, "echo hi", timeout_sec=30)
     assert code == 0
     assert out == "ok"
-    assert "timeout -k 5 30 sh -c" in c.last_cmd
-    assert "echo hi" in c.last_cmd
+
+    # 🌟 9b-fix: argv list 形式（绕开 docker-py shlex.split 歧义）
+    assert isinstance(c.last_cmd, list)
+    assert c.last_cmd[:6] == ["timeout", "-k", "5", "30", "sh", "-c"]
+    assert c.last_cmd[6] == "echo hi"
 
 
 def test_exec_with_timeout_124_marker():
