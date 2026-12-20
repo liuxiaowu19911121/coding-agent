@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import argparse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -33,6 +34,11 @@ def main() -> int:
     if not check_prereqs():
         return 2
 
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--force-rerun", action="store_true",
+                    help="跳过幂等检查，强制重跑")
+    args = parser.parse_args()
+
     project_id = "project_study"
     base_dir = os.path.join(HOST_WORKSPACES_ROOT, project_id, "base")
     if not os.path.isdir(base_dir):
@@ -56,7 +62,10 @@ def main() -> int:
         )
 
     print("🚀 运行存量迭代冒烟任务（persist=False，不修改 base）...")
-    result = run_agent_task.apply(args=(requirement, project_id, False)).get()
+    # 调用时透传
+    result = run_agent_task.apply(
+        args=(requirement, project_id, False, None, args.force_rerun)
+    ).get()
     print("STATUS:", result.get("status"))
     if "error" in result:
         print("ERROR:", result["error"])

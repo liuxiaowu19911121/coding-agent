@@ -19,6 +19,7 @@ import prompts
 from tracer import Trace, Span
 from ast_compressor import extract_multi_file_call_chains, compress_multi_files, stitch_multi_files
 from repo_mapper import RepoMapper
+from budget import BudgetExceededError
 
 load_dotenv()
 app = Celery('agent_tasks', broker='redis://localhost:6379/0', backend='redis://localhost:6379/0')
@@ -53,6 +54,31 @@ def _select_model(span_name: str) -> str:
     return HEAVY_MODEL
 
 HOST_WORKSPACES_ROOT = os.path.expanduser("~/.coding_agent_cache/workspaces")
+
+
+_FALLBACK_ELIGIBLE_ERRORS = (
+    "RateLimitError",
+    "APITimeoutError",
+    "APIConnectionError",
+    "InternalServerError",
+    "ServiceUnavailableError",
+)
+
+
+def _is_fallback_eligible(e: Exception) -> bool:
+    """仅对服务端/网络类错误 fallback；认证/参数错误不 fallback。"""
+    name = type(e).__name__
+    if name in _FALLBACK_ELIGIBLE_ERRORS:
+        return True
+    mro_names = {c.__name__ for c in type(e).__mro__}
+    return bool(mro_names & set(_FALLBACK_ELIGIBLE_ERRORS))
+
+
+def _select_fallback(primary: str) -> str | None:
+    fb = os.getenv("LLM_MODEL_FALLBACK", "").strip()
+    if fb and fb != primary:
+        return fb
+    return None
 
 
 # ================= 存量 base 加载 =================
@@ -302,25 +328,67 @@ def _filter_error_log(error_log: str, baseline_sig_strs: set[str]) -> str:
 def call_llm(system_prompt, user_content, trace, span_name, model: str | None = None):
     if model is None:
         model = _select_model(span_name)
-    with Span(span_name) as span:
-        span.set_attribute("model", model)
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ]
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.1,
-            max_tokens=4096,
-        )
-        trace.record_tokens(response.usage.prompt_tokens, response.usage.completion_tokens)
-        span.set_attribute(
-            "tokens",
-            f"in:{response.usage.prompt_tokens}, out:{response.usage.completion_tokens}",
-        )
-    trace.add_span(span)
-    return response.choices[0].message.content
+
+    # 🌟 9c-1: 预算检查（调用前，快速失败）
+    tracker = getattr(trace, "budget_tracker", None)
+    if tracker is not None:
+        tracker.check_tokens(trace.total_prompt_tokens, trace.total_completion_tokens)
+        tracker.check_duration()
+
+    # 🌟 9c-1: 候选模型列表（主 + 可选 fallback）
+    candidates = [model]
+    fb = _select_fallback(model)
+    if fb:
+        candidates.append(fb)
+
+    last_error: Exception | None = None
+    for i, m in enumerate(candidates):
+        span = Span(span_name)
+        span.set_attribute("model", m)
+        if i > 0:
+            span.set_attribute("fallback_from", model)
+        try:
+            with span:
+                messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ]
+                response = client.chat.completions.create(
+                    model=m,
+                    messages=messages,
+                    temperature=0.1,
+                    max_tokens=4096,
+                )
+                trace.record_tokens(
+                    response.usage.prompt_tokens,
+                    response.usage.completion_tokens,
+                )
+                span.set_attribute(
+                    "tokens",
+                    f"in:{response.usage.prompt_tokens}, out:{response.usage.completion_tokens}",
+                )
+            trace.add_span(span)
+
+            if tracker is not None:
+                tracker.check_tokens(
+                    trace.total_prompt_tokens, trace.total_completion_tokens
+                )
+
+            return response.choices[0].message.content
+        except BudgetExceededError:
+            span.set_attribute("error", "BudgetExceededError")
+            trace.add_span(span)
+            raise
+        except Exception as e:
+            span.set_attribute("error", type(e).__name__)
+            trace.add_span(span)   # 🌟 异常也记 span
+            last_error = e
+            if _is_fallback_eligible(e) and i < len(candidates) - 1:
+                print(f"⚠️ 模型 {m} 失败 ({type(e).__name__})，fallback 到 {candidates[i + 1]}")
+                continue
+            raise
+
+    raise last_error if last_error else RuntimeError("call_llm 无候选模型成功")
 
 
 # ================= AST 骨架化 + 上下文组装 =================
@@ -1335,13 +1403,16 @@ def call_mcp_sandbox(
     files: dict,
     requirements: list,
     workspace_dir: str | None = None,
-    test_targets: list[str] | None = None,   # 🌟 Step 7c
+    test_targets: list[str] | None = None,
+    sandbox_timeout: int | None = None,   # 🌟 9c-1
 ) -> tuple[bool, str, dict]:
     args = {"files": files, "requirements": requirements}
     if workspace_dir:
         args["workspace_dir"] = workspace_dir
     if test_targets:
         args["test_targets"] = test_targets
+    if sandbox_timeout:
+        args["sandbox_timeout"] = int(sandbox_timeout)
 
     async def _async_call():
         async with Client("http://127.0.0.1:8000/mcp") as mcp_client:
@@ -1608,12 +1679,20 @@ def handle_evaluating(state: AgentState, trace: Trace):
         else:
             print(f"🎯 增量验证目标（{target_reason}）：{test_targets}")
 
+        # 🌟 9c-1: 从预算取 sandbox timeout（0/None 用默认 15s）
+        _tracker = getattr(trace, "budget_tracker", None)
+        _sb_timeout = (
+            _tracker.budget.max_sandbox_seconds
+            if _tracker and _tracker.budget.max_sandbox_seconds
+            else None
+        )
         with Span(f"Sandbox_Eval_Try{state.attempt}") as s_eval:
             success, state.error_log, updated_files = call_mcp_sandbox(
                 changed_only,
                 state.requirements,
                 workspace_dir=state.workspace_dir,
                 test_targets=test_targets,
+                sandbox_timeout=_sb_timeout,
             )
             for k, v in updated_files.items():
                 state.files[k] = v
@@ -1622,9 +1701,16 @@ def handle_evaluating(state: AgentState, trace: Trace):
                 s_eval.set_attribute("test_targets_count", len(test_targets))
         trace.add_span(s_eval)
     else:
+        _tracker = getattr(trace, "budget_tracker", None)
+        _sb_timeout = (
+            _tracker.budget.max_sandbox_seconds
+            if _tracker and _tracker.budget.max_sandbox_seconds
+            else None
+        )
         with Span(f"Sandbox_Eval_Try{state.attempt}") as s_eval:
             success, state.error_log, updated_files = call_mcp_sandbox(
-                state.files, state.requirements
+                state.files, state.requirements,
+                sandbox_timeout=_sb_timeout,
             )
             state.files = updated_files
             s_eval.set_attribute("success", success)
@@ -1632,6 +1718,13 @@ def handle_evaluating(state: AgentState, trace: Trace):
 
     if success:
         state.phase = "REVIEWING"
+        return
+
+    # 🌟 9b-fix2: 沙箱基础设施异常（chmod/mkdir/put_archive/容器不可用）不是代码错误，
+    # 交给 LLM Fixer 只会死循环烧 token，直接 FAILED 快速暴露
+    if state.error_log and "沙箱执行异常" in state.error_log:
+        print(f"🚨 沙箱基础设施异常，跳过 Fixer 直接失败：\n{state.error_log[:300]}")
+        state.phase = "FAILED"
         return
 
     # 🌟 Step 7b: 存量无测试 base 的 "no tests ran" 视为通过（pytest exit_code=5）
@@ -2017,6 +2110,7 @@ def run_agent_task(
 
     # ── 项目级分布式锁（仅 existing 模式）────────────────────────
     lock = RedisProjectLock(redis_client, project_id) if project_id else None
+    idem_registered = False
 
     try:
         if lock:
@@ -2028,13 +2122,13 @@ def run_agent_task(
 
         if not force_rerun:
             register_idempotency(redis_client, idem_key, task_id, ttl=3600)
+            idem_registered = True
 
         executor = select_executor(executor_name, redis_client)
         print(f"\n[Worker] 执行器: {executor.name} | task_id: {task_id}")
 
         result = executor.run(ctx)
 
-        # 结果存储（供幂等重放）
         task_result = {
             "status": result.status,
             "files": result.files,
@@ -2048,14 +2142,23 @@ def run_agent_task(
 
         save_task_result(redis_client, task_id, task_result, ttl=3600)
 
-        # 幂等键处理：成功保留，失败释放（允许重试）
         if result.status == "SUCCESS":
             keep_idempotency(redis_client, idem_key, ttl=3600)
+            idem_registered = False
         else:
             release_idempotency(redis_client, idem_key)
+            idem_registered = False
 
         return task_result
 
+    except BaseException:
+        # 捕获 KeyboardInterrupt/SystemExit/任何异常，避免 Ctrl+C 后幂等键残留锁死重试
+        if idem_registered:
+            try:
+                release_idempotency(redis_client, idem_key)
+            except Exception:
+                pass
+        raise
     finally:
         if lock:
             lock.release()

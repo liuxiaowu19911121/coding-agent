@@ -28,6 +28,7 @@ class Trace:
         self.spans = []
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
+        self.budget_tracker = None   # 🌟 9c-1: 由 Executor 挂载，call_llm 检查
 
     def add_span(self, span):
         self.spans.append(span)
