@@ -1555,6 +1555,13 @@ def _export_trace(
             "per_model_tokens": payload["per_model_tokens"],
             "per_role_tokens": payload["per_role_tokens"],
             "spans_count": len(payload["spans"]),
+            # 🌟 9c-3: 错误归因 / 评分摘要
+            "error_type": (extra or {}).get("error_type"),
+            "committed": state.committed,
+            "patch_length": (extra or {}).get("patch_length", 0),
+            "fixer_hallucination_count": state.fixer_hallucination_count,
+            "baseline_tests_generated": state.baseline_tests_generated,
+            "changed_files_count": len(state.changed_files),
         }
         metrics_path = os.path.join(TRACES_DIR, "_metrics.jsonl")
         with open(metrics_path, "a", encoding="utf-8") as fh:
