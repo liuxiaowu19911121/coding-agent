@@ -13,6 +13,7 @@ from executors.base import ExecResult, TaskContext
 from state_store import cas_set_state
 from tracer import Trace
 from budget import BudgetExceededError, BudgetTracker
+from file_store import LazyFileStore
 
 # 延迟导入：避免与 tasks.py 形成顶层循环（tasks 会延迟 import 本模块）
 from tasks import (
@@ -70,36 +71,49 @@ class NativePipelineExecutor:
             )
             if ctx.mode == "existing":
                 try:
-                    base_files = load_base_files(ctx.project_id)
-                    if not base_files:
+                    base_dir = os.path.join(HOST_WORKSPACES_ROOT, ctx.project_id, "base")
+                    if not os.path.isdir(base_dir):
+                        err = (
+                            f"base 目录 {ctx.project_id}/base 不存在: {base_dir}\n"
+                            f"（请先在 host 上准备 {base_dir}/）"
+                        )
+                        print(f"🚨 {err}")
+                        _export_trace(trace, state, "FAILED", ctx.task_id,
+                                      extra={"status": "FAILED", "error": err,
+                                             "error_type": "ENV_ERROR"})
+                        return ExecResult(status="FAILED", error=err,
+                                          error_type="ENV_ERROR",
+                                          duration_ms=int((time.time() - t0) * 1000))
+
+                    # 🌟 9c-2a: 用 LazyFileStore（背靠磁盘）替代全量 dict
+                    base_store = LazyFileStore(base_dir)
+                    if len(base_store) == 0:
                         err = f"base 目录 {ctx.project_id}/base 为空或不存在"
                         print(f"🚨 {err}")
                         _export_trace(trace, state, "FAILED", ctx.task_id,
-                                      extra={"status": "FAILED",
-                                             "error": err,
+                                      extra={"status": "FAILED", "error": err,
                                              "error_type": "ENV_ERROR"})
-                        return ExecResult(
-                            status="FAILED", error=err, error_type="ENV_ERROR",
-                            duration_ms=int((time.time() - t0) * 1000),
-                        )
-                    state.files = base_files
-                    state.original_files = dict(base_files)
-                    state.base_hash = _compute_files_hash(base_files)
-                    state.requirements = _detect_base_dependencies(base_files, ctx.project_id)
+                        return ExecResult(status="FAILED", error=err,
+                                          error_type="ENV_ERROR",
+                                          duration_ms=int((time.time() - t0) * 1000))
+
+                    state.files = base_store
+                    state.original_files = LazyFileStore(base_dir)  # 独立实例
+                    state.base_hash = _compute_files_hash(base_store)
+                    state.requirements = _detect_base_dependencies(base_store, ctx.project_id)
                     print(
-                        f"📚 已从 base 加载 {len(base_files)} 个文件"
-                        f"（已保存 base 快照，requirements={state.requirements}）"
+                        f"📚 已从 base 加载 {len(base_store)} 个文件"
+                        f"（LazyFileStore, base_dir={base_dir}, "
+                        f"requirements={state.requirements}）"
                     )
                 except RuntimeError as e:
                     print(f"🚨 {e}")
                     _export_trace(trace, state, "FAILED", ctx.task_id,
-                                  extra={"status": "FAILED",
-                                         "error": str(e),
+                                  extra={"status": "FAILED", "error": str(e),
                                          "error_type": "ENV_ERROR"})
-                    return ExecResult(
-                        status="FAILED", error=str(e), error_type="ENV_ERROR",
-                        duration_ms=int((time.time() - t0) * 1000),
-                    )
+                    return ExecResult(status="FAILED", error=str(e),
+                                      error_type="ENV_ERROR",
+                                      duration_ms=int((time.time() - t0) * 1000))
 
         # ---------------------------------------------------- 状态机循环
         budget_exceeded = False
@@ -217,9 +231,15 @@ class NativePipelineExecutor:
                 "commit_error": commit_error,
                 "patch_length": len(patch_str or ""),
             })
+            # 🌟 9c-2a: 存量 LazyFileStore 只返回变更内容（overlay），
+            # 避免 ExecResult.files 全量膨胀 / JSON 序列化失败
+            if isinstance(state.files, LazyFileStore):
+                exec_files = dict(state.files._overlay)
+            else:
+                exec_files = state.files
             return ExecResult(
                 status="SUCCESS",
-                files=state.files,
+                files=exec_files,
                 patch=patch_str,
                 committed=committed,
                 tokens_in=tokens_in,

@@ -252,7 +252,17 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
 
 def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, str]) -> dict[str, str]:
     """多文件 AST 缝合器，支持自动导包、深层模块前缀匹配、typing 兜底"""
-    stitched_files = original_files.copy()
+    # 🌟 9c-2a: LazyFileStore 只 copy 需要 stitch 的文件（避免全量读盘）
+    from file_store import LazyFileStore
+
+    if isinstance(original_files, LazyFileStore):
+        stitched_files: dict[str, str] = {}
+        for k in fixed_files.keys():
+            if k in original_files:
+                stitched_files[k] = original_files[k]
+    else:
+        stitched_files = original_files.copy()
+        
     repo_map = RepoMapper(original_files)
     builtin_names = set(dir(builtins))
     

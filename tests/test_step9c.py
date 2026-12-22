@@ -299,10 +299,23 @@ def test_native_executor_catches_llm_exception_existing_mode(monkeypatch, tmp_pa
     from executors.native import NativePipelineExecutor
     import tasks as tasks_mod
 
+    # 🌟 9c-2a-fix: 造真实 base 目录（9c-2a 后 native.py 走 LazyFileStore 读盘，
+    # 不再调 load_base_files；mock 那个函数已失效）
+    workspaces = tmp_path / "workspaces"
+    (workspaces / "proj1" / "base" / "src").mkdir(parents=True)
+    (workspaces / "proj1" / "base" / "src" / "a.py").write_text(
+        "x = 1\n", encoding="utf-8"
+    )
+
+    # native.py 顶层 import 了 HOST_WORKSPACES_ROOT（已绑定引用），
+    # 必须 monkeypatch 它而不是 tasks.HOST_WORKSPACES_ROOT
+    monkeypatch.setattr(
+        "executors.native.HOST_WORKSPACES_ROOT", str(workspaces)
+    )
+    monkeypatch.setattr(tasks_mod, "TRACES_DIR", str(tmp_path / "traces"))
+
     rc = fakeredis.FakeRedis(decode_responses=True)
     ex = NativePipelineExecutor(rc)
-
-    monkeypatch.setattr(tasks_mod, "TRACES_DIR", str(tmp_path))
 
     ctx = TaskContext(
         task_id="t_llm_err_existing",
@@ -313,12 +326,7 @@ def test_native_executor_catches_llm_exception_existing_mode(monkeypatch, tmp_pa
         budget=Budget(),
     )
 
-    # 补齐 existing 模式初始化阶段的依赖
-    monkeypatch.setattr(
-        "executors.native.load_base_files",
-        lambda pid: {"src/a.py": "x = 1\n"},
-    )
-    monkeypatch.setattr("executors.native._compute_files_hash", lambda f: "hash")
+    # _detect_base_dependencies 走真实也可，mock 掉更稳（避免读 tomllib / AST 扫描）
     monkeypatch.setattr(
         "executors.native._detect_base_dependencies",
         lambda f, p: [],
@@ -338,7 +346,7 @@ def test_native_executor_catches_llm_exception_existing_mode(monkeypatch, tmp_pa
     assert res.error_type == "LLM_AUTH_ERROR"
     assert "AuthenticationError" in res.error
 
-    trace_path = tmp_path / "t_llm_err_existing.json"
-    assert trace_path.exists()
+    trace_path = tmp_path / "traces" / "t_llm_err_existing.json"
+    assert trace_path.exists(), f"trace 未导出: {trace_path}"
     data = json.loads(trace_path.read_text(encoding="utf-8"))
     assert data["extra"]["error_type"] == "LLM_AUTH_ERROR"

@@ -20,6 +20,7 @@ from tracer import Trace, Span
 from ast_compressor import extract_multi_file_call_chains, compress_multi_files, stitch_multi_files
 from repo_mapper import RepoMapper
 from budget import BudgetExceededError
+from file_store import LazyFileStore
 
 load_dotenv()
 app = Celery('agent_tasks', broker='redis://localhost:6379/0', backend='redis://localhost:6379/0')
@@ -143,13 +144,11 @@ class AgentState:
         self.version: int = 0
 
     def to_dict(self):
-        return {
+        d = {
             "requirement": self.requirement,
             "mode": self.mode,
             "workspace_dir": self.workspace_dir,
             "plan": self.plan,
-            "files": self.files,
-            "original_files": self.original_files,   # 🌟 新增
             "context_files": self.context_files,
             "target_files": self.target_files,
             "changed_files": list(self.changed_files),
@@ -161,18 +160,35 @@ class AgentState:
             "last_error_hash": self.last_error_hash,
             "same_error_count": self.same_error_count,
             "is_success": self.is_success,
-            "baseline_signatures": list(self.baseline_signatures),   # 🌟 新增
+            "baseline_signatures": list(self.baseline_signatures),
             "last_fixer_output_hash": self.last_fixer_output_hash,
             "fixer_hallucination_count": self.fixer_hallucination_count,
-            # 🌟 Step 7b
             "baseline_tests_generated": self.baseline_tests_generated,
-            # 🌟 Step 8a
             "persist": self.persist,
             "base_hash": self.base_hash,
             "committed": self.committed,
-            # 🌟 Step 9a: CAS version
             "version": self.version,
         }
+        # 🌟 9c-2a: files 序列化分支（LazyFileStore → persist_dict；dict → 原样）
+        if isinstance(self.files, LazyFileStore):
+            d["files_kind"] = "lazy"
+            d["files"] = None
+            d["files_persist"] = self.files.to_persist_dict()
+        else:
+            d["files_kind"] = "dict"
+            d["files"] = self.files
+            d["files_persist"] = None
+
+        if isinstance(self.original_files, LazyFileStore):
+            d["original_files_kind"] = "lazy"
+            d["original_files"] = None
+            d["original_files_persist"] = self.original_files.to_persist_dict()
+        else:
+            d["original_files_kind"] = "dict"
+            d["original_files"] = self.original_files
+            d["original_files_persist"] = None
+
+        return d
 
     @classmethod
     def from_dict(cls, data: dict):
@@ -182,8 +198,22 @@ class AgentState:
             workspace_dir=data.get("workspace_dir"),
         )
         state.plan = data.get("plan", "")
-        state.files = data.get("files", {})
-        state.original_files = data.get("original_files", {})   # 🌟 新增
+
+        # 🌟 9c-2a: files 反序列化
+        files_kind = data.get("files_kind", "dict")
+        if files_kind == "lazy":
+            persist = data.get("files_persist")
+            state.files = LazyFileStore.from_persist_dict(persist) if persist else {}
+        else:
+            state.files = data.get("files") or {}
+
+        of_kind = data.get("original_files_kind", "dict")
+        if of_kind == "lazy":
+            persist = data.get("original_files_persist")
+            state.original_files = LazyFileStore.from_persist_dict(persist) if persist else {}
+        else:
+            state.original_files = data.get("original_files") or {}
+
         state.context_files = data.get("context_files", [])
         state.target_files = data.get("target_files", [])
         state.changed_files = set(data.get("changed_files", []))
@@ -195,17 +225,13 @@ class AgentState:
         state.last_error_hash = data.get("last_error_hash")
         state.same_error_count = data.get("same_error_count", 0)
         state.is_success = data.get("is_success", False)
-        state.baseline_signatures = set(data.get("baseline_signatures", []))   # 🌟 新增
-        # 🌟 Step 6b
+        state.baseline_signatures = set(data.get("baseline_signatures", []))
         state.last_fixer_output_hash = data.get("last_fixer_output_hash")
         state.fixer_hallucination_count = data.get("fixer_hallucination_count", 0)
-        # 🌟 Step 7b
         state.baseline_tests_generated = data.get("baseline_tests_generated", False)
-        # 🌟 Step 8a
         state.persist = data.get("persist", False)
         state.base_hash = data.get("base_hash")
         state.committed = data.get("committed", False)
-        # 🌟 Step 9a: CAS version
         state.version = int(data.get("version", 0))
         return state
 
@@ -225,6 +251,25 @@ def parse_multi_files(text: str) -> dict:
             path = path[1:]
         files[path] = content.strip()
     return files
+
+
+def _stitch_and_apply(state: AgentState, new_files: dict[str, str]):
+    """把 new_files 缝合进 state.files（兼容 dict 和 LazyFileStore）。
+
+    原地修改 state.files，**同时返回 state.files**，
+    这样 `_stitch_and_apply(state, x)` 和 `state.files = _stitch_and_apply(state, x)`
+    两种写法结果都正确（防 Python "原地修改返回 None" 陷阱）。
+    """
+    if not new_files:
+        return state.files
+    stitched = stitch_multi_files(state.files, new_files)
+    if isinstance(state.files, LazyFileStore):
+        for k in new_files.keys():
+            if k in stitched:
+                state.files[k] = stitched[k]
+    else:
+        state.files = stitched
+    return state.files
 
 
 def extract_error_trace(error_log: str, max_chars: int = 3000) -> str:
@@ -508,38 +553,48 @@ def _build_review_diff(state: AgentState, max_per_file: int = 5000) -> tuple[str
 # ================= 🌟 新增：最终 patch 生成（Step 7a） =================
 
 def _build_final_patch(state: AgentState) -> str:
-    """
-    构造最终 patch（用于 git apply）。
-    - 存量模式：original_files vs files（含新增 / 修改）
-    - 绿地模式：files 全量作为新增文件
-
-    不做截断——patch 是给用户 git apply 的最终产物，截断会破坏格式合法性。
-    """
     if state.mode == "existing":
         base_for_diff = state.original_files
     else:
-        # 绿地模式：所有 state.files 都算新增（不存在 original_files）
         base_for_diff = {}
 
     diff_parts: list[str] = []
-    for f in sorted(state.files):
-        old = base_for_diff.get(f)   # None → 新增文件
-        new = state.files[f]
-        if old is None:
-            d = _generate_unified_diff(f, None, new)
-        elif old != new:
-            d = _generate_unified_diff(f, old, new)
-        else:
-            continue
-        if d:
-            # 🌟 关键修复：确保每个文件 diff 以 \n 结尾
-            # （state.files 经 parse_multi_files.strip() 后通常无末尾 \n，
-            #  unified_diff 输出的最后一行可能不带 \n，多文件拼接时会 corrupt）
-            if not d.endswith("\n"):
-                d += "\n"
-            diff_parts.append(d)
 
-    patch = "".join(diff_parts)   # 每个 part 都以 \n 结尾，直接拼接
+    if isinstance(state.files, LazyFileStore):
+        # 存量 LazyFileStore：只对 overlay + deleted 做 diff（不做全量遍历）
+        touched = set(state.files._overlay) | state.files._deleted
+        for f in sorted(touched):
+            old = base_for_diff.get(f) if hasattr(base_for_diff, "get") else None
+            new = state.files.get(f) if f not in state.files._deleted else None
+            if old == new:
+                continue
+            if new is None:
+                # 删除文件的 diff（当前项目主要走新增/修改路径，删除暂跳过）
+                continue
+            if old is None:
+                d = _generate_unified_diff(f, None, new)
+            else:
+                d = _generate_unified_diff(f, old, new)
+            if d:
+                if not d.endswith("\n"):
+                    d += "\n"
+                diff_parts.append(d)
+    else:
+        for f in sorted(state.files):
+            old = base_for_diff.get(f)
+            new = state.files[f]
+            if old is None:
+                d = _generate_unified_diff(f, None, new)
+            elif old != new:
+                d = _generate_unified_diff(f, old, new)
+            else:
+                continue
+            if d:
+                if not d.endswith("\n"):
+                    d += "\n"
+                diff_parts.append(d)
+
+    patch = "".join(diff_parts)
     print(f"📦 最终 patch 长度: {len(patch)} 字符，涵盖 {len(diff_parts)} 个文件")
     return patch
 
@@ -810,7 +865,7 @@ def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
     old_changed = set(state.changed_files)
 
     # 4. 暂存到 state
-    state.files = stitch_multi_files(state.files, baseline_files)
+    _stitch_and_apply(state, baseline_files)
     state.changed_files.update(baseline_files.keys())
 
     # 5. 沙箱验证
@@ -999,26 +1054,30 @@ def _compute_affected_tests(state: AgentState) -> tuple[list[str] | None, str]:
 
 # ================= 🌟 新增：多轮迭代 / Base 持久化（Step 8a） =================
 
-def _compute_files_hash(files: dict[str, str]) -> str:
-    """对 .py 文件快照做稳定哈希，用于乐观锁并发控制。"""
+def _compute_files_hash(files) -> str:
+    """对 .py 文件快照做稳定哈希，用于乐观锁并发控制。
+
+    统一算法：路径 + sha256(内容)。dict 即时算，LazyFileStore 用 _base_index。
+    两种输入的 hash 结果可直接比较。
+    """
     h = hashlib.sha256()
-    for k in sorted(files.keys()):
-        h.update(k.encode("utf-8"))
-        h.update(b"\0")
-        h.update(files[k].encode("utf-8"))
-        h.update(b"\0")
+    if isinstance(files, LazyFileStore):
+        for k in sorted(files._base_index):
+            h.update(k.encode("utf-8"))
+            h.update(b"\0")
+            h.update(files._base_index[k].encode("utf-8"))
+            h.update(b"\0")
+    else:
+        for k in sorted(files.keys()):
+            h.update(k.encode("utf-8"))
+            h.update(b"\0")
+            content_hash = hashlib.sha256(files[k].encode("utf-8")).hexdigest()
+            h.update(content_hash.encode("utf-8"))
+            h.update(b"\0")
     return h.hexdigest()
 
 
 def _commit_state_to_base(state: AgentState, task_id: str) -> tuple[bool, str]:
-    """
-    将 state.files 写回 project 的 base 目录（存量模式 persist=True 时调用）。
-    - 乐观锁：当前 base hash 与 state.base_hash 不一致 → 拒绝提交
-    - 备份旧 base .py 到 <project_id>/.snapshots/<task_id>/
-    - 写入 _manifest.json 记录 added/modified/deleted，便于一键回滚
-    - 只写 .py 文件；保留 .ruff.toml 等非 .py 文件
-    - 单文件原子替换（tmp + os.replace）
-    """
     if not state.workspace_dir:
         return False, "workspace_dir 为空"
 
@@ -1036,23 +1095,45 @@ def _commit_state_to_base(state: AgentState, task_id: str) -> tuple[bool, str]:
     if state.base_hash and current_hash != state.base_hash:
         return False, "base 已被其他任务修改（乐观锁冲突），请重试"
 
-    # 计算变更清单（仅 .py）
-    added_files = sorted(
-        f for f in state.files
-        if f.endswith(".py") and f not in current_base_files
-    )
-    modified_files = sorted(
-        f for f in state.files
-        if f.endswith(".py")
-        and f in current_base_files
-        and state.files[f] != current_base_files[f]
-    )
-    deleted_files = sorted(
-        f for f in current_base_files
-        if f.endswith(".py") and f not in state.files
-    )
+    # ── 计算变更清单（仅 .py）──
+    if isinstance(state.files, LazyFileStore):
+        state_keys = set(state.files.keys())
+        current_keys = set(current_base_files.keys())
+        added_files = sorted(
+            f for f in state_keys - current_keys if f.endswith(".py")
+        )
+        deleted_files = sorted(
+            f for f in current_keys - state_keys if f.endswith(".py")
+        )
+        modified_files = []
+        for f in sorted(state_keys & current_keys):
+            if not f.endswith(".py"):
+                continue
+            state_hash = state.files._base_index.get(f)
+            if state_hash is None:
+                state_hash = hashlib.sha256(
+                    state.files._overlay.get(f, "").encode("utf-8")
+                ).hexdigest()
+            cur_hash = hashlib.sha256(current_base_files[f].encode("utf-8")).hexdigest()
+            if state_hash != cur_hash:
+                modified_files.append(f)
+    else:
+        added_files = sorted(
+            f for f in state.files
+            if f.endswith(".py") and f not in current_base_files
+        )
+        modified_files = sorted(
+            f for f in state.files
+            if f.endswith(".py")
+            and f in current_base_files
+            and state.files[f] != current_base_files[f]
+        )
+        deleted_files = sorted(
+            f for f in current_base_files
+            if f.endswith(".py") and f not in state.files
+        )
 
-    # 备份旧 base .py 到快照目录 + 写清单
+    # 备份 + manifest（不变）
     snapshot_dir = os.path.join(
         HOST_WORKSPACES_ROOT, project_id, ".snapshots", task_id
     )
@@ -1076,22 +1157,43 @@ def _commit_state_to_base(state: AgentState, task_id: str) -> tuple[bool, str]:
     except Exception as e:
         print(f"⚠️ 备份旧 base 快照失败（忽略）: {e}")
 
-    # 写回 state.files 的所有 .py 文件
+    # ── 写回 state.files（只写变更）──
     written = 0
     try:
-        for rel_path, content in state.files.items():
-            if not rel_path.endswith(".py"):
-                continue
-            rel_clean = rel_path.lstrip("/")
-            if ".." in rel_clean.split("/"):
-                continue
-            full = os.path.join(base_dir, rel_clean)
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            tmp = full + ".tmp_commit"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(content)
-            os.replace(tmp, full)
-            written += 1
+        if isinstance(state.files, LazyFileStore):
+            for rel_path, content in state.files._overlay.items():
+                if not rel_path.endswith(".py"):
+                    continue
+                rel_clean = rel_path.lstrip("/")
+                if ".." in rel_clean.split("/"):
+                    continue
+                full = os.path.join(base_dir, rel_clean)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                tmp = full + ".tmp_commit"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                os.replace(tmp, full)
+                written += 1
+            for rel_path in state.files._deleted:
+                if not rel_path.endswith(".py"):
+                    continue
+                full = os.path.join(base_dir, rel_path.lstrip("/"))
+                if os.path.isfile(full):
+                    os.remove(full)
+        else:
+            for rel_path, content in state.files.items():
+                if not rel_path.endswith(".py"):
+                    continue
+                rel_clean = rel_path.lstrip("/")
+                if ".." in rel_clean.split("/"):
+                    continue
+                full = os.path.join(base_dir, rel_clean)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                tmp = full + ".tmp_commit"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                os.replace(tmp, full)
+                written += 1
     except Exception as e:
         return False, f"写回 base 失败: {e}"
 
@@ -1637,7 +1739,7 @@ def _handle_planning_existing(state: AgentState, trace: Trace):
         state.phase = "FAILED"
         return
 
-    state.files = stitch_multi_files(state.files, filtered)
+    _stitch_and_apply(state, filtered)
     state.changed_files.update(filtered.keys())
     print(f"已缝合 {len(filtered)} 个主代码文件")
 
@@ -1654,7 +1756,7 @@ def _handle_planning_existing(state: AgentState, trace: Trace):
 
     if test_files:
         valid_tests = {k: v for k, v in test_files.items() if k.startswith("tests/")}
-        state.files = stitch_multi_files(state.files, valid_tests)
+        _stitch_and_apply(state, valid_tests)
         state.changed_files.update(valid_tests.keys())
         print(f"已缝合 {len(valid_tests)} 个测试文件")
 
@@ -2023,7 +2125,7 @@ def handle_fixing(state: AgentState, trace: Trace):
                 coder_patch[k] = v
 
         if coder_patch:
-            state.files = stitch_multi_files(state.files, coder_patch)
+            _stitch_and_apply(state, coder_patch)
             state.changed_files.update(coder_patch.keys())
             print(f"已缝合 {len(coder_patch)} 个主代码修复")
 
@@ -2039,7 +2141,7 @@ def handle_fixing(state: AgentState, trace: Trace):
     if fixed_test_files:
         tester_patch = {k: v for k, v in fixed_test_files.items() if k.startswith("tests/")}
         if tester_patch:
-            state.files = stitch_multi_files(state.files, tester_patch)
+            _stitch_and_apply(state, tester_patch)
             state.changed_files.update(tester_patch.keys())
             print(f"已缝合 {len(tester_patch)} 个测试修复")
 
