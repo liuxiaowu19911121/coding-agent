@@ -21,6 +21,7 @@ from ast_compressor import extract_multi_file_call_chains, compress_multi_files,
 from repo_mapper import RepoMapper
 from budget import BudgetExceededError
 from file_store import LazyFileStore
+from repo_index import RepoIndex
 
 load_dotenv()
 app = Celery('agent_tasks', broker='redis://localhost:6379/0', backend='redis://localhost:6379/0')
@@ -142,6 +143,8 @@ class AgentState:
         self.baseline_tests_generated: bool = False
         # 🌟 Step 9a: Checkpoint CAS 版本号（旧数据缺省 0）
         self.version: int = 0
+        # 🌟 9c-2b: 轻量仓库索引（存量模式构建，随 checkpoint 持久化）
+        self.repo_index = None
 
     def to_dict(self):
         d = {
@@ -168,6 +171,9 @@ class AgentState:
             "base_hash": self.base_hash,
             "committed": self.committed,
             "version": self.version,
+            "repo_index": (
+                self.repo_index.to_dict() if self.repo_index is not None else None
+            ),
         }
         # 🌟 9c-2a: files 序列化分支（LazyFileStore → persist_dict；dict → 原样）
         if isinstance(self.files, LazyFileStore):
@@ -233,6 +239,8 @@ class AgentState:
         state.base_hash = data.get("base_hash")
         state.committed = data.get("committed", False)
         state.version = int(data.get("version", 0))
+        ri = data.get("repo_index")
+        state.repo_index = RepoIndex.from_dict(ri) if ri else None
         return state
 
 
@@ -254,21 +262,23 @@ def parse_multi_files(text: str) -> dict:
 
 
 def _stitch_and_apply(state: AgentState, new_files: dict[str, str]):
-    """把 new_files 缝合进 state.files（兼容 dict 和 LazyFileStore）。
-
-    原地修改 state.files，**同时返回 state.files**，
-    这样 `_stitch_and_apply(state, x)` 和 `state.files = _stitch_and_apply(state, x)`
-    两种写法结果都正确（防 Python "原地修改返回 None" 陷阱）。
-    """
+    """把 new_files 缝合进 state.files（兼容 dict 和 LazyFileStore），
+    并同步增量更新 state.repo_index。返回 state.files 防止误用赋值为 None。"""
     if not new_files:
         return state.files
-    stitched = stitch_multi_files(state.files, new_files)
+    stitched = stitch_multi_files(
+        state.files, new_files, repo_index=state.repo_index
+    )
     if isinstance(state.files, LazyFileStore):
         for k in new_files.keys():
             if k in stitched:
                 state.files[k] = stitched[k]
     else:
         state.files = stitched
+    if state.repo_index is not None:
+        for k in new_files.keys():
+            if k in stitched:
+                state.repo_index.update_file(k, stitched[k])
     return state.files
 
 
@@ -823,7 +833,7 @@ def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
     print("🔧 尝试为无测试 base 生成基线测试...")
 
     # 1. 输入：src/ 全部源码 + 符号清单
-    repo_map = RepoMapper(state.files)
+    repo_map = RepoMapper(state.files, repo_index=state.repo_index)
     inventory_lines = []
     for mod_name, symbols in repo_map.module_symbols.items():
         if not symbols:
@@ -888,6 +898,81 @@ def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
         state.files = old_files
         state.changed_files = old_changed
         return False
+
+
+def _compute_affected_tests_from_index(
+    state: AgentState, idx: RepoIndex
+) -> tuple[list[str] | None, str]:
+    if state.mode != "existing":
+        return None, "greenfield mode"
+    if not state.changed_files:
+        return None, "no changed_files"
+
+    for cf in state.changed_files:
+        if (
+            cf.endswith("contracts.py")
+            or cf.endswith("conftest.py")
+            or cf.endswith("__init__.py")
+            or cf in ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
+        ):
+            return None, f"global/config file changed: {cf}"
+
+    all_test_files: list[str] = []
+    for k in idx.file_to_module:
+        if not k.startswith("tests/") or not k.endswith(".py"):
+            continue
+        base = k.rsplit("/", 1)[-1]
+        if base == "__init__.py":
+            continue
+        if base.startswith("test_") or base.endswith("_test.py"):
+            all_test_files.append(k)
+
+    if not all_test_files:
+        return None, "no test files in project"
+
+    changed_src = {
+        f for f in state.changed_files
+        if f.startswith("src/") and f.endswith(".py")
+    }
+    changed_tests = {f for f in state.changed_files if f in all_test_files}
+
+    if not changed_src:
+        if changed_tests:
+            return sorted(changed_tests), f"only test changes ({len(changed_tests)})"
+        return None, "no src changes and no test changes"
+
+    file_deps = idx.file_deps
+
+    def get_trans_deps(start_file: str) -> set[str]:
+        seen: set[str] = set()
+        queue = list(file_deps.get(start_file, set()))
+        while queue:
+            cur = queue.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            queue.extend(file_deps.get(cur, set()))
+        return seen
+
+    for k in idx.file_to_module:
+        if k.endswith("conftest.py"):
+            if get_trans_deps(k) & changed_src:
+                return None, f"conftest {k} depends on changed src"
+
+    affected: set[str] = set(changed_tests)
+    for tf in all_test_files:
+        if tf in affected:
+            continue
+        if get_trans_deps(tf) & changed_src:
+            affected.add(tf)
+
+    if not affected:
+        return None, "no affected test identified (fallback to full)"
+    if len(affected) >= len(all_test_files):
+        return None, "all tests affected"
+    if len(all_test_files) >= 8 and len(affected) * 2 >= len(all_test_files):
+        return None, f"affected ratio too high ({len(affected)}/{len(all_test_files)})"
+    return sorted(affected), f"affected {len(affected)}/{len(all_test_files)}"
     
 # ================= 🌟 新增：增量验证影响面分析（Step 7c） =================
 
@@ -898,6 +983,8 @@ def _compute_affected_tests(state: AgentState) -> tuple[list[str] | None, str]:
       - test_targets 为 None → 回退全量 pytest
       - test_targets 为 list[str] → 只跑这些测试文件
     """
+    if getattr(state, "repo_index", None) is not None:
+        return _compute_affected_tests_from_index(state, state.repo_index)
     if state.mode != "existing":
         return None, "greenfield mode"
 
@@ -1535,7 +1622,7 @@ def call_mcp_sandbox(
 def handle_analyzing(state: AgentState, trace: Trace):
     print("\n[Phase 0] Analyzing existing codebase...")
 
-    repo_map = RepoMapper(state.files)
+    repo_map = RepoMapper(state.files, repo_index=state.repo_index)
 
     inventory_lines = []
     for mod_name, symbols in repo_map.module_symbols.items():
@@ -1798,6 +1885,9 @@ def handle_evaluating(state: AgentState, trace: Trace):
             )
             for k, v in updated_files.items():
                 state.files[k] = v
+            if state.repo_index is not None:
+                for k, v in updated_files.items():
+                    state.repo_index.update_file(k, v)
             s_eval.set_attribute("success", success)
             if test_targets is not None:
                 s_eval.set_attribute("test_targets_count", len(test_targets))
@@ -2014,7 +2104,10 @@ def handle_fixing(state: AgentState, trace: Trace):
     print(f"\n提取到的报错日志如下:\n{'='*30}\n{compressed_error}\n{'='*30}")
 
     call_chains = extract_multi_file_call_chains(compressed_error)
-    sliced_files = compress_multi_files(state.files, call_chains, compressed_error)
+    sliced_files = compress_multi_files(
+        state.files, call_chains, compressed_error,
+        repo_index=state.repo_index,
+    )
 
     original_chars = sum(len(v) for v in state.files.values())
     sliced_chars = sum(len(v) for v in sliced_files.values())

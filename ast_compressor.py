@@ -55,7 +55,12 @@ def extract_multi_file_call_chains(error_log: str) -> dict[str, list[int]]:
                 
     return file_lines
 
-def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]], error_log: str) -> dict[str, str]:
+def compress_multi_files(
+    files: dict[str, str],
+    call_chains: dict[str, list[int]],
+    error_log: str,
+    repo_index=None,
+) -> dict[str, str]:
     """
     多文件 AST 切片：保留报错涉及的文件，并自动追溯其依赖的上游/下游文件。
     """
@@ -68,7 +73,7 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
         # 如果提取到涉及文件，只切片这些文件 + 其直接依赖
         if involved_files:
             compressed = {}
-            repo_map = RepoMapper(files)
+            repo_map = RepoMapper(files, repo_index=repo_index)
             for f in involved_files:
                 if f in files:
                     compressed[f] = files[f]
@@ -80,7 +85,7 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
         print(f"⚠️ ImportError 无法定位文件，降级全量下发")
         return files
         
-    repo_map = RepoMapper(files)
+    repo_map = RepoMapper(files, repo_index=repo_index)
     compressed_files = {}
     
     # 记录需要溯源的符号（既包含全路径，也包含短名称）
@@ -250,7 +255,11 @@ def compress_multi_files(files: dict[str, str], call_chains: dict[str, list[int]
     compressed_files = {k: v for k, v in compressed_files.items() if not k.endswith("__init__.py")}
     return compressed_files
 
-def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, str]) -> dict[str, str]:
+def stitch_multi_files(
+    original_files: dict[str, str],
+    fixed_files: dict[str, str],
+    repo_index=None,
+) -> dict[str, str]:
     """多文件 AST 缝合器，支持自动导包、深层模块前缀匹配、typing 兜底"""
     # 🌟 9c-2a: LazyFileStore 只 copy 需要 stitch 的文件（避免全量读盘）
     from file_store import LazyFileStore
@@ -263,7 +272,7 @@ def stitch_multi_files(original_files: dict[str, str], fixed_files: dict[str, st
     else:
         stitched_files = original_files.copy()
         
-    repo_map = RepoMapper(original_files)
+    repo_map = RepoMapper(original_files, repo_index=repo_index)
     builtin_names = set(dir(builtins))
     
     # typing 标准库兜底映射表

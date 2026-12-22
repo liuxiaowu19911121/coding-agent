@@ -14,6 +14,7 @@ from state_store import cas_set_state
 from tracer import Trace
 from budget import BudgetExceededError, BudgetTracker
 from file_store import LazyFileStore
+from repo_index import RepoIndex
 
 # 延迟导入：避免与 tasks.py 形成顶层循环（tasks 会延迟 import 本模块）
 from tasks import (
@@ -56,6 +57,13 @@ class NativePipelineExecutor:
             except (json.JSONDecodeError, KeyError) as e:
                 print(f"⚠️ 断点数据解析失败，忽略并重新开始: {e}")
                 state = None
+            if (
+                state is not None
+                and state.mode == "existing"
+                and state.repo_index is None
+                and isinstance(state.files, LazyFileStore)
+            ):
+                state.repo_index = RepoIndex.build_from_files(state.files)
             if state is not None and state.phase in ["SUCCESS", "FAILED"]:
                 return self._finalize(state, trace, t0, redis_key, pipeline_error=pipeline_error)
             if state is None:
@@ -98,6 +106,13 @@ class NativePipelineExecutor:
                                           duration_ms=int((time.time() - t0) * 1000))
 
                     state.files = base_store
+                    t_idx = time.time()
+                    state.repo_index = RepoIndex.build_from_files(base_store)
+                    print(
+                        f"🧭 构建 RepoIndex: "
+                        f"{len(state.repo_index.file_to_module)} 文件, "
+                        f"{int((time.time() - t_idx) * 1000)} ms"
+                    )
                     state.original_files = LazyFileStore(base_dir)  # 独立实例
                     state.base_hash = _compute_files_hash(base_store)
                     state.requirements = _detect_base_dependencies(base_store, ctx.project_id)

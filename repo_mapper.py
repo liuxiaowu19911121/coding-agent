@@ -2,12 +2,22 @@
 import ast
 
 class RepoMapper:
-    def __init__(self, files: dict[str, str]):
+    def __init__(self, files: dict[str, str], repo_index=None):
         self.files = files
+        self.repo_index = repo_index
         self.module_symbols = {}
-        # 🌟 反向调用图升级：{全路径或模块名: {调用方文件集合}}
         self.reverse_callers = {}
-        self.build_map()
+        if repo_index is not None:
+            self._load_from_index(repo_index)
+        else:
+            self.build_map()
+
+    def _load_from_index(self, idx) -> None:
+        self.module_symbols = {
+            mod: dict.fromkeys(syms.keys(), None)
+            for mod, syms in idx.module_symbols.items()
+        }
+        self.reverse_callers = {k: set(v) for k, v in idx.reverse_callers.items()}
 
     def build_map(self):
         """构建基于模块路径的符号表与高精度反向调用图"""
@@ -102,6 +112,43 @@ class RepoMapper:
         """
         基于当前文件路径，精准解析字面量符号（如 utils_a.process）到底属于哪个文件。
         """
+        if self.repo_index is not None:
+            idx = self.repo_index
+            current_module = idx.file_to_module.get(current_filepath, "")
+            if current_module and symbol_name in idx.module_symbols.get(current_module, {}):
+                return current_filepath, None
+
+            li = idx.local_imports.get(current_filepath, {})
+            # 精确别名：from src.x import y as alias
+            if symbol_name in li:
+                full = li[symbol_name]
+                if "." in full:
+                    mod_part, sym_part = full.rsplit(".", 1)
+                    tf = idx.module_to_file.get(mod_part)
+                    if tf and sym_part in idx.module_symbols.get(mod_part, {}):
+                        return tf, None
+                tf = idx.module_to_file.get(full)
+                if tf:
+                    return tf, None
+
+            # 前缀别名：utils_a.process
+            for alias, full in li.items():
+                if symbol_name.startswith(alias + "."):
+                    real_sym = symbol_name[len(alias) + 1:]
+                    tf = idx.module_to_file.get(full)
+                    if tf and real_sym in idx.module_symbols.get(full, {}):
+                        return tf, None
+
+            # 全局唯一兜底（与旧逻辑一致，用完整 symbol_name）
+            matches = []
+            for mod, syms in idx.module_symbols.items():
+                if symbol_name in syms:
+                    tf = idx.module_to_file.get(mod)
+                    if tf:
+                        matches.append(tf)
+            if len(matches) == 1:
+                return matches[0], None
+            return None
         current_module = current_filepath.replace("/", ".").replace(".py", "").lstrip(".")
         
         # 1. 优先查当前文件自己有没有定义该名字
