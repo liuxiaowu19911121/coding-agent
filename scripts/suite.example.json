@@ -1,0 +1,18 @@
+[
+  {
+    "id": "existing_filter_by_level",
+    "requirement": "给 log-analyzer 增加按 level 过滤的统计能力：\n在 src/aggregator.py 中新增 filter_by_level(logs, level) 函数，\n返回一个 list[ParsedLog]，只包含 level 匹配的日志。\n",
+    "project_id": "project_study",
+    "base_dir": "~/.coding_agent_cache/workspaces/project_study/base",
+    "persist": false,
+    "eval_timeout": 120
+  },
+  {
+    "id": "greenfield_binary_search",
+    "requirement": "实现一个二分查找算法 `binary_search(arr, target)`，返回索引，找不到返回-1。",
+    "project_id": null,
+    "base_dir": null,
+    "persist": false,
+    "eval_timeout": 120
+  }
+]
