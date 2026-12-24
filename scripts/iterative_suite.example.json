@@ -1,0 +1,77 @@
+[
+  {
+    "project_id": "project_logstats",
+    "rounds": [
+      {
+        "round": 1,
+        "requirement": "在 src/aggregator.py 中新增函数 filter_by_level(logs, level) -> list[ParsedLog]，返回所有 level 字段等于给定 level 的日志。请在 tests/test_aggregator.py 中补充至少 2 个测试用例。"
+      },
+      {
+        "round": 2,
+        "requirement": "新增文件 src/exporter.py，提供函数 export_csv(logs, path) -> int：把日志列表写成 CSV 文件（表头 timestamp,level,message），返回写入行数。必须使用标准库 csv 和 pathlib，不得引入第三方依赖。新增 tests/test_exporter.py 覆盖正常写入与空列表两个场景。"
+      },
+      {
+        "round": 3,
+        "requirement": "增强 filter_by_level：level 匹配改为大小写不敏感；当 logs 为空列表或 level 为空字符串时返回空列表，不得抛异常。不要修改 src/contracts.py。补齐对应边界测试。"
+      },
+      {
+        "round": 4,
+        "requirement": "在 src/aggregator.py 中新增函数 aggregate_by_window(logs, window_seconds) -> dict[str, int]，按 timestamp 字符串前缀分桶统计数量。注意：返回值是运行时动态 key 的 dict，绝对不要向 src/contracts.py 新增 TypedDict。补充至少 2 个测试。"
+      },
+      {
+        "round": 5,
+        "requirement": "重构 src/aggregator.py 中 aggregate_logs 的内部实现，使用 collections.Counter 简化计数逻辑。保持函数签名与返回值结构完全不变，不得修改 src/contracts.py，不得破坏现有测试。"
+      }
+    ]
+  },
+  {
+    "project_id": "project_ordersvc",
+    "rounds": [
+      {
+        "round": 1,
+        "requirement": "在 src/service.py 新增 cancel_order(repo, order_id) -> Order：只允许从 PENDING 状态转为 CANCELLED，并把该订单所有 items 的库存加回 repo。若订单不存在抛 KeyError，若状态不是 PENDING 抛 ValueError。新增对应测试。"
+      },
+      {
+        "round": 2,
+        "requirement": "在 src/service.py 新增 list_orders_by_status(repo, status: str, page: int, page_size: int) -> list[Order]，按 status 过滤后分页返回。page 从 1 开始，page_size 必须 >= 1。非法参数抛 ValueError。补充测试。"
+      },
+      {
+        "round": 3,
+        "requirement": "新增 src/pricing.py，提供纯函数 compute_discount(items, rules) 与默认 PRICE_TABLE。rules 为 dict[sku, percent]，percent 在 0~100 之间。不要修改 src/contracts.py。新增 tests/test_pricing.py。"
+      },
+      {
+        "round": 4,
+        "requirement": "在 src/service.py 新增函数 preview_order_total(repo, items, rules) -> int，复用 src/pricing.py 计算折扣后总价（单位：分）。不修改 src/contracts.py 和 create_order。补充测试。"
+      },
+      {
+        "round": 5,
+        "requirement": "边界修复：create_order 遇到空 items 或 quantity <= 0 时抛 ValueError；cancel_order 遇到未知 order_id 抛 KeyError、已 CANCELLED 抛 ValueError。补齐边界测试且不得破坏既有测试。"
+      }
+    ]
+  },
+  {
+    "project_id": "project_ratelimit",
+    "rounds": [
+      {
+        "round": 1,
+        "requirement": "在 src/limiter.py 中新增类 TokenBucketLimiter，支持令牌桶算法：构造参数 (rate: float, capacity: int)，check(key, now) -> Decision。不要修改 SlidingWindowLimiter 的公共接口。新增 tests/test_token_bucket.py。"
+      },
+      {
+        "round": 2,
+        "requirement": "在 src/limiter.py 中为 SlidingWindowLimiter 新增 check_multi(tenant_id, keys, now) -> dict[str, Decision]，按 tenant 维度对多个 key 批量检查，保持输入 keys 顺序。补充测试。"
+      },
+      {
+        "round": 3,
+        "requirement": "新增 src/metrics.py，提供 Counters 类记录 allowed/denied 计数并提供 snapshot() 返回 dict。在 SlidingWindowLimiter.check 内部调用计数器（不改变 check 返回值结构）。不要引入第三方依赖。补充测试。"
+      },
+      {
+        "round": 4,
+        "requirement": "边界修复：当 now 小于该 key 上一次调用的时间（时钟回拨）时，SlidingWindowLimiter 不得把计数错误清空，应安全处理（例如忽略旧的过期淘汰并保守拒绝）。补充时钟回拨和窗口溢出测试。"
+      },
+      {
+        "round": 5,
+        "requirement": "在 src/limiter.py 新增方法 check_batch(self, requests: list[tuple[str, float]]) -> list[Decision]，按顺序返回每个请求的 Decision。补充至少 3 个测试，包括混合允许/拒绝的序列。"
+      }
+    ]
+  }
+]

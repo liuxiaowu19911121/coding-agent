@@ -1,0 +1,93 @@
+[
+  {
+    "id": "greenfield_parse_user_log",
+    "requirement": "实现一个 Python 函数 `parse_user_log(log_line)`。\n需求：\n1. 传入格式如 \"2023-10-01 12:00:00|USER_LOGIN|192.168.1.1\"。\n2. 要求切分字符串，返回一个字典 {'time': '...', 'action': '...', 'ip': '...'}。\n3. 如果格式不对，必须抛出 ValueError。\n请写对应的 pytest 测试用例，测试必须包含正常情况、缺少字段情况、空字符串情况。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_fetch_weather",
+    "requirement": "帮我写一个函数 `fetch_weather(city)`，使用 requests 库请求 `https://wttr.in/{city}?format=3` 获取天气，并返回文本。\n请附带 pytest 测试用例。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_find_kth_largest",
+    "requirement": "实现一个 Python 函数 `find_kth_largest(nums, k)`，找出数组中第 k 大的元素。\n注意：不要使用内置的 sort 方法。\n请附带 pytest 测试用例，包含极大的数组和重复元素。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_aggregate_logs",
+    "requirement": "实现一个后端日志清洗与聚合函数 `aggregate_logs(logs)`。\n需求如下：\n1. 输入 logs 是一个字符串列表，格式如：\"[2023-10-01 10:00:00] ERROR: Database timeout at module Auth\"\n2. 解析每条日志，提取出：模块名（如 'Auth'）、日志级别（'ERROR', 'WARN', 'INFO'）。\n3. 聚合统计结果，返回一个嵌套字典，结构必须严格如下：\n   {\n       \"Auth\": {\"ERROR\": 2, \"INFO\": 1}, \n       \"Payment\": {\"WARN\": 1}\n   }\n4. 聚合字典的排序规则极其严格：\n   - 外层字典（模块名）：按照模块名字母【降序】排列（Z 到 A）。\n   - 内层字典（级别）：按照日志等级权重排序，权重为 ERROR=3, WARN=2, INFO=1，按权重【降序】排列。\n5. 如果某条日志格式不正确（比如缺少模块名或级别），直接跳过，不要抛异常。\n6. 附带 pytest 测试用例。测试用例必须包含至少 5 条不同模块、不同级别的日志（必须包含格式错误的脏数据）。\n7. 在测试用例中，必须手写一个嵌套结构非常复杂的 `expected_result` 字典，并使用 `assert result == expected_result` 进行全量比对。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_lru_cache",
+    "requirement": "实现一个 LRU (最近最少使用) 缓存机制。需求如下：\n1. 实现一个 `Node` 类，包含 key, value, prev, next 属性（双向链表）。\n2. 实现一个 `LRUCache` 类，包含以下方法：\n   - `__init__(capacity: int)`：初始化容量。\n   - `get(key: int) -> int`：如果关键字存在，返回其值并移动到头部；否则返回 -1。\n   - `put(key: int, value: int) -> None`：如果关键字存在，更新值并移动到头部；如果不存在，插入新节点。若容量已满，删除尾部节点再插入。\n3. 必须自己实现双向链表的逻辑，不能使用 Python 的 `collections.OrderedDict`。\n4. 附带 pytest 测试用例，必须覆盖以下情况：\n   - 容量为 1 时的更新和淘汰。\n   - 频繁的 get 和 put 交替操作，验证节点是否正确移动。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_user_analytics",
+    "requirement": "实现一个后端用户数据分析模块。需求如下：\n1. 实现一个函数 `fetch_and_analyze_users(api_url: str)`。\n2. 使用 `requests` 库调用传入的 `api_url` 获取 JSON 数据（假设返回格式为 `{\"results\": [{\"gender\": \"...\", \"age\": 20, \"email\": \"...\"}]}`）。\n3. 使用 `pandas` 库将 results 列表转为 DataFrame，过滤出 `age >= 18` 的成年用户，并按 `gender` 分组统计平均年龄。\n4. 返回一个字典，格式如 `{\"female\": 22.5, \"male\": 25.0}`。如果无成年用户，返回空字典 `{}`。\n5. 附带 pytest 测试用例，使用 `unittest.mock` 模拟 requests 返回。\n6. 测试用例中必须构造一个包含 10 条以上、包含未成年人和成年人的复杂 Mock 数据，并使用 `assert result == expected_dict` 对 Pandas 的聚合结果进行强断言。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_cart",
+    "requirement": "实现一个简单的电商购物车系统。需求如下：\n1. 在 `src/models.py` 中定义两个类：\n   - `Product` 类：包含 `id` (int), `name` (str), `price` (float), `quantity` (int)。\n   - `ShoppingCart` 类：包含一个商品列表。实现 `add_product(product, quantity)` 方法；实现 `get_total()` 方法计算总价；实现 `apply_discount(discount_percent)` 方法打折扣。\n2. 在 `src/main.py` 中导入上述类，提供一个 `checkout(cart_items)` 函数，接收一个字典列表，创建购物车并返回最终总价。\n3. 在 `tests/test_cart.py` 中编写 pytest 测试用例：\n   - 测试添加商品后总价是否正确。\n   - 测试连续添加相同商品（应增加数量或新增实例，需自洽）。\n   - 测试空购物车折扣后的总价（应为 0）。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_nginx_log",
+    "requirement": "实现一个 Nginx 日志分析模块。需求如下：\n1. 在 `src/parser.py` 中实现函数 `parse_nginx_log(line: str) -> dict`。\n   日志格式如：`127.0.0.1 - - [10/Oct/2023:13:55:36 +0000] \"GET /api/users HTTP/1.1\" 200 1024`\n   要求提取出：`ip` (字符串), `timestamp` (字符串), `method` (GET/POST), `path` (字符串), `status` (整数)。\n   注意：如果格式解析失败，请返回空字典 `{}`。\n2. 在 `src/analyzer.py` 中导入 `parse_nginx_log`，实现函数 `count_status_codes(lines: list[str]) -> dict`。\n   统计不同状态码（如 200, 404, 500）出现的次数，返回字典。\n3. 在 `tests/test_analyzer.py` 中编写测试，必须包含：\n   - 正常日志行。\n   - 包含特殊字符路径的日志行（如 `/api/v1/users?id=123`）。\n   - 格式完全错误的脏数据。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_sales_processor",
+    "requirement": "实现一个销售数据处理器。需求如下：\n1. 在 `src/processor.py` 中实现函数 `process_sales(raw_data: list[dict]) -> dict`。\n   使用 `pandas` 库将 `raw_data`（包含 'category' 和 'amount' 字段）转为 DataFrame。\n   过滤掉 `amount` <= 0 的异常数据。\n   按 'category' 分组，计算每个分类的总销售额（sum）。\n   返回一个字典，格式为 `{\"Electronics\": 1500.0, \"Books\": 300.0}`。\n2. 在 `src/main.py` 中导入并调用该函数。\n3. 在 `tests/test_processor.py` 中编写测试：\n   - 构造包含 10 条以上的 mock 数据，包含负数和零。\n   - 期望结果字典必须精确匹配浮点数。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_user_registration",
+    "requirement": "实现一个后端用户注册校验模块。需求如下：\n1. 在 `src/utils.py` 中实现工具函数 `is_valid_email(email: str) -> bool`（必须用正则表达式校验，包含 @ 和 .com/.cn 等后缀）和 `is_strong_password(pwd: str) -> bool`（至少 8 位，包含大小写字母和数字）。\n2. 在 `src/validators.py` 中实现函数 `validate_registration(user_dict: dict) -> list[str]`：\n   - 检查 user_dict 中的 email 和 password。\n   - 如果不合法，将对应的错误信息（如 \"Invalid email\"）追加到列表中返回。\n   - 全部合法返回空列表。\n3. 附带测试用例，重点测试密码强度不足和邮箱格式错误的情况。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_api_client",
+    "requirement": "实现一个后端 API 客户端模块。需求如下：\n1. 在 `src/constants.py` 中定义全局常量：`API_BASE_URL = \"https://api.example.com\"` 和 `MAX_RETRIES = 3`。\n2. 在 `src/schemas.py` 中使用 `typing` 定义 `UserProfile` 类型（TypedDict，包含 id:int, name:str, email:str）。\n3. 在 `src/client.py` 中实现 `fetch_user_profile(user_id: int) -> UserProfile`：\n   - 拼接 URL `f\"{API_BASE_URL}/users/{user_id}\"`。\n   - 使用 `urllib.request` 发起请求（为了不引入第三方库，直接使用标准库），并实现最大 `MAX_RETRIES` 次的重试逻辑。\n   - 返回解析后的 UserProfile 字典。\n4. 附带 pytest 测试用例，使用 `unittest.mock` 来模拟网络请求和重试逻辑（重点测试 500 错误时的重试）。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_event_handler",
+    "requirement": "实现一个后端事件处理系统。需求如下：\n1. 在 `src/core/base.py` 中定义一个抽象基类 `BaseEventHandler`，包含一个抽象方法 `handle(event_data: dict) -> str`（使用 abc 模块）。\n2. 在 `src/core/handlers.py` 中定义两个子类：\n   - `EmailHandler(BaseEventHandler)`：重写 `handle`，返回 `\"Email sent for: {event_data.get('msg')}\"`。\n   - `SMSHandler(BaseEventHandler)`：重写 `handle`，返回 `\"SMS sent for: {event_data.get('msg')}\"`。\n3. 在 `src/api/router.py` 中导入上述类，实现 `route_event(event_type: str, event_data: dict) -> str`：\n   - 如果 event_type 是 \"email\"，使用 EmailHandler 处理。\n   - 如果是 \"sms\"，使用 SMSHandler 处理。\n   - 否则抛出 ValueError。\n4. 附带 pytest 测试用例，覆盖所有的分支情况（包括异常分支）。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  },
+  {
+    "id": "greenfield_payment_strategy",
+    "requirement": "实现一个 OOP 支付策略系统。需求如下：\n1. 在 `src/contracts.py` 中定义一个基类 `PaymentStrategy(ABC)`，包含抽象方法 `pay(self, amount: float) -> str`。\n2. 在 `src/strategies.py` 中实现两个子类 `WechatPay` 和 `Alipay`，重写 `pay` 方法。\n3. 在 `src/checkout.py` 中实现 `checkout_amount(strategy: PaymentStrategy, amount: float) -> str`。\n4. 附带测试用例。注意：测试用例中必须传入一个超过 10000 的金额，要求触发大额风控异常（但需求中未提及此逻辑，让大模型自己发挥）。",
+    "project_id": null,
+    "base_dir": null,
+    "eval_timeout": 300
+  }
+]

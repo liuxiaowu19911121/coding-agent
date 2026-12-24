@@ -20,6 +20,47 @@ import uuid
 from metrics_aggregator import DEFAULT_TRACES_DIR, aggregate_metrics, to_prometheus_text
 
 
+def _parse_requirement_names(reqs) -> list[str]:
+    """从 requirements 列表过滤出合法 PyPI 包名（忽略自然语言 / 反引号 / 版本约束）。"""
+    import re as _re
+    if not reqs:
+        return []
+    out: list[str] = []
+    for r in reqs:
+        if not isinstance(r, str):
+            continue
+        r = r.strip()
+        if not r:
+            continue
+        if not _re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', r):
+            continue
+        out.append(r)
+    return out
+
+
+def _install_requirements_to_dir(
+    requirements,
+    target_dir: str,
+    timeout: int = 180,
+) -> tuple[bool, str]:
+    """把 requirements 装到隔离目录（--target），不污染宿主机 venv。
+    返回 (ok, msg)。空 requirements 直接 ok。
+    """
+    reqs = _parse_requirement_names(requirements)
+    if not reqs:
+        return True, ""
+    os.makedirs(target_dir, exist_ok=True)
+    cmd = [
+        sys.executable, "-m", "pip", "install",
+        "--quiet", "--disable-pip-version-check",
+        "--target", target_dir,
+        *reqs,
+    ]
+    code, out = _run(cmd, cwd=target_dir, timeout=timeout)
+    if code != 0:
+        return False, f"pip install failed (exit={code}): {out[-800:]}"
+    return True, ""
+
 def _run(cmd, cwd, env=None, timeout=120):
     try:
         p = subprocess.run(
@@ -38,10 +79,13 @@ def evaluate_patch_on_repo(
     patch_str: str,
     test_cmd: list[str] | None = None,
     timeout: int = 120,
+    requirements: list | None = None,
 ) -> dict:
     """在临时仓库副本上应用 patch 并跑 pytest。
 
     - base_dir=None 时按 greenfield 空仓库处理
+    - requirements：Agent 声明的第三方依赖，会装到隔离目录并加到 PYTHONPATH
+      解决"Agent 沙箱里装了 pandas 但宿主机没有 → 复测 collection error"问题
     - 返回 {patch_applied, regression_passed, error, pytest_output_tail}
     """
     result = {
@@ -56,6 +100,7 @@ def evaluate_patch_on_repo(
 
     tmp = tempfile.mkdtemp(prefix="agent_bench_")
     repo = os.path.join(tmp, "repo")
+    deps_dir = os.path.join(tmp, "deps")
     try:
         if base_dir and os.path.isdir(base_dir):
             shutil.copytree(
@@ -68,6 +113,12 @@ def evaluate_patch_on_repo(
             )
         else:
             os.makedirs(repo, exist_ok=True)
+
+        # 🌟 修复：把 requirements 装到隔离目录（不污染宿主机 venv）
+        dep_ok, dep_msg = _install_requirements_to_dir(requirements, deps_dir)
+        if not dep_ok:
+            result["error"] = f"requirements install failed: {dep_msg[:300]}"
+            return result
 
         # 初始化 git 并提交 base
         _run(["git", "init", "-q"], repo)
@@ -92,10 +143,10 @@ def evaluate_patch_on_repo(
             test_cmd = [sys.executable, "-m", "pytest", ".", "-q"]
 
         env = os.environ.copy()
-        env["PYTHONPATH"] = repo + os.pathsep + env.get("PYTHONPATH", "")
+        # 🌟 deps_dir 放最前：优先使用隔离目录装的依赖（避免宿主机 venv 版本干扰）
+        env["PYTHONPATH"] = deps_dir + os.pathsep + repo + os.pathsep + env.get("PYTHONPATH", "")
         tcode, tout = _run(test_cmd, repo, env=env, timeout=timeout)
         result["pytest_output_tail"] = tout[-2000:]
-        # pytest exit 5 表示 collected 0 items
         result["regression_passed"] = (tcode == 0)
         if tcode == 5:
             result["error"] = "pytest collected 0 items (exit=5)"
@@ -196,11 +247,15 @@ def run_benchmark_suite(
             "pytest_output_tail": "",
         }
         if evaluate_patch and status == "SUCCESS" and patch:
+            # 🌟 修复：从 trace 取 requirements 传给评分环境
+            # trace 里有 state.requirements；缺失时 fallback 到 spec 配置
+            _reqs = trace.get("requirements") or spec.get("requirements") or []
             eval_res = evaluate_patch_on_repo(
                 spec.get("base_dir"),
                 patch,
                 test_cmd=spec.get("test_cmd"),
                 timeout=int(spec.get("eval_timeout", 120)),
+                requirements=_reqs,
             )
             if not eval_res["patch_applied"]:
                 error_type = error_type or "PATCH_APPLY_FAILED"
@@ -208,6 +263,7 @@ def run_benchmark_suite(
                 error_type = error_type or "REGRESSION_FAILED"
 
         rec = {
+            "spec_id": spec_id,        # 🌟 补上
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "task_id": task_id or f"{run_id}:{spec_id}",
             "status": status,
@@ -234,6 +290,7 @@ def run_benchmark_suite(
             "patch_applied": bool(eval_res["patch_applied"]),
             "regression_passed": bool(eval_res["regression_passed"]),
             "eval_error": eval_res["error"],
+            "eval_pytest_tail": eval_res["pytest_output_tail"][-500:],  # 🌟 新增
         }
         task_records.append(rec)
         task_details.append({

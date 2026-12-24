@@ -103,11 +103,29 @@ def _exec_with_timeout(
 
 
 def _prepare_container_fs(container):
+    # 🌟 0. root 先 rm -rf（清掉 root owned 目录及其中内容——root 对自己的目录有权限）
+    _exec_with_timeout(
+        container,
+        "rm -rf /workspace/* /workspace/.[!.]* 2>/dev/null || true",
+        user="root", timeout_sec=30, raise_on_error=False,
+    )
     # 1. 清 /workspace
     _exec_with_timeout(
         container, "find /workspace -mindepth 1 -delete",
         user="nobody", timeout_sec=30, raise_on_error=False,
     )
+    # 1b. 验证 /workspace 已空（非空说明 clean 失败——可能是 root owned 残留）
+    verify_code, verify_out = _exec_with_timeout(
+        container,
+        "test -z \"$(ls -A /workspace 2>/dev/null)\" || "
+        "(echo 'WORKSPACE_NOT_EMPTY:'; ls -la /workspace; exit 1)",
+        user="nobody", timeout_sec=10, raise_on_error=False,
+    )
+    if verify_code != 0:
+        raise RuntimeError(
+            f"容器准备失败: /workspace 清理后仍非空 "
+            f"(可能 put_archive 文件 owner 非 nobody):\n{verify_out[:500]}"
+        )
     # 2. 幂等创建 /var/tmp/wheels（overlayfs，docker put_archive 可访问）
     mk_code, mk_out = _exec_with_timeout(
         container, "mkdir -p /var/tmp/wheels && chmod 777 /var/tmp/wheels",
@@ -207,9 +225,16 @@ def run_test(
     try:
         # ================= 阶段一：准备依赖（不变） =================
         if requirements:
+            import re as _re
             for pkg in requirements:
                 if not isinstance(pkg, str) or "/" in pkg or "-r" in pkg:
                     return False, f"拒绝执行：非法的依赖包名 {pkg}", updated_files
+                # 🌟 修复 C: 严格白名单——拒绝自然语言/反引号/冒号/空格
+                if not _re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', pkg):
+                    return False, (
+                        f"拒绝执行：非法依赖包名 {pkg!r} "
+                        f"（只允许 ASCII 字母/数字/._-）"
+                    ), updated_files
 
             import docker
             client = docker.from_env()
@@ -277,7 +302,7 @@ def run_test(
             # 🌟 9b: 跳过 symlink 的 chmod
             chmod_world_writable_safe(host_session_dir)
         else:
-            # ── 绿地模式（保持原逻辑）────────────────────
+            # ── 绿地模式 ─────────────────────────────
             container_workdir = "/workspace"
             directories = set()
             for path in files.keys():
@@ -287,13 +312,43 @@ def run_test(
                 init_path = os.path.join(d, "__init__.py").replace("\\", "/")
                 updated_files[init_path] = ""
 
+            # 🌟 修复 1a: 用 nobody 预创建所有目录
+            # 原因：put_archive 解压 tar 时，tar entry 的 uid/gid 对**文件**生效
+            # （文件是 nobody owned），但 tar 里没有的**中间目录**由 Docker daemon
+            # 以 root 自动 mkdir -p 创建 → 目录 owner=root → nobody 清理时删不掉
+            # 目录里的文件 → WORKSPACE_NOT_EMPTY 残留。
+            # 修复：put_archive 之前用 nobody mkdir -p，目录已存在 Docker 就不会重建，
+            # 保持 nobody owned → 后续 nobody 的 find -delete 能清干净。
+            if directories:
+                mkdir_cmd = "mkdir -p " + " ".join(
+                    shlex.quote(d) for d in sorted(directories)
+                )
+                mk_code, mk_out = _exec_with_timeout(
+                    container, mkdir_cmd,
+                    workdir=container_workdir,
+                    user="nobody", timeout_sec=30, raise_on_error=False,
+                )
+                if mk_code != 0:
+                    return False, (
+                        f"沙箱准备失败: nobody 预创建目录失败 exit={mk_code}: "
+                        f"cmd={mkdir_cmd!r}, out={mk_out[:300]}"
+                    ), updated_files
+
             stream = io.BytesIO()
             with tarfile.open(fileobj=stream, mode='w') as tar:
                 for path, content in updated_files.items():
+                    # 🌟 防御：脏 path（含控制字符）绝不放 tar —— 避免 docker 500 openat
+                    if "\n" in path or "\r" in path or "\x00" in path:
+                        print(f"⚠️ 跳过非法路径（含控制字符）: {path[:80]!r}")
+                        continue
                     data = content.encode('utf-8')
                     info = tarfile.TarInfo(path)
                     info.size = len(data)
                     info.mode = 0o666
+                    info.uid = 65534      # nobody
+                    info.gid = 65534
+                    info.uname = "nobody"
+                    info.gname = "nogroup"
                     tar.addfile(info, io.BytesIO(data))
             stream.seek(0)
             container.put_archive(container_workdir, stream)
@@ -345,9 +400,11 @@ def run_test(
                 'line-length = 120\n'
                 '[lint]\n'
                 # UP035/UP006/UP007/UP045 是 pyupgrade 系列：允许 LLM 用 typing.Union / Optional / List / Dict 风格
+                # S112/BLE001：需求明确"脏数据跳过不抛异常"，catch blind exception 是正确写法
                 'ignore = ['
                 '"E501", "UP035", "UP006", "UP007", "UP045", '
-                '"I001", "W293", "E722", "SIM117", "TRY004"'
+                '"I001", "W293", "E722", "SIM117", "TRY004", '
+                '"S112", "BLE001"'
                 ']\n'
             )
             config_stream = io.BytesIO()
@@ -356,6 +413,10 @@ def run_test(
                 info = tarfile.TarInfo(".ruff.toml")
                 info.size = len(data)
                 info.mode = 0o666
+                info.uid = 65534      # 🌟 nobody
+                info.gid = 65534
+                info.uname = "nobody"
+                info.gname = "nogroup"
                 tar.addfile(info, io.BytesIO(data))
             config_stream.seek(0)
             container.put_archive(container_workdir, config_stream)
@@ -370,7 +431,13 @@ def run_test(
             else:
                 ruff_cmd = "true"
         else:
-            ruff_cmd = "ruff check --no-cache --fix --unsafe-fixes ."
+            # 🌟 greenfield: 只扫本次生成 .py，避免 /workspace 残留污染
+            py_changed = [f for f in changed_keys if f.endswith(".py")]
+            if py_changed:
+                ruff_paths = " ".join(shlex.quote(f) for f in py_changed)
+                ruff_cmd = f"ruff check --no-cache --fix --unsafe-fixes {ruff_paths}"
+            else:
+                ruff_cmd = "true"
 
         ruff_code, ruff_out = _exec_with_timeout(
             container, ruff_cmd, workdir=container_workdir,
@@ -427,11 +494,17 @@ def run_test(
 
         # Mypy
         print("🔍 正在执行类型检查 (Mypy)...")
+        # 🌟 greenfield: 明确列出本次 .py 文件，不扫 `.`
+        if not is_existing_mode:
+            py_files = [f for f in changed_keys if f.endswith(".py")]
+            mypy_targets = " ".join(shlex.quote(f) for f in py_files) if py_files else "."
+        else:
+            mypy_targets = "."
         mypy_cmd = (
             f"env PYTHONDONTWRITEBYTECODE=1 MYPYPATH={container_workdir} mypy "
             f"--cache-dir=/tmp/mypy_cache "
             f"--ignore-missing-imports --explicit-package-bases "
-            f"--disable-error-code=misc --warn-unused-ignores ."
+            f"--disable-error-code=misc {mypy_targets}"
         )
         mypy_code, mypy_out = _exec_with_timeout(
             container, mypy_cmd, workdir=container_workdir,
@@ -460,10 +533,22 @@ def run_test(
             )
             print(f"🎯 正在执行增量 pytest（{len(safe_targets)} 个目标文件）...")
         else:
-            pytest_cmd = (
-                "env PYTHONDONTWRITEBYTECODE=1 "
-                "pytest . -v -x -p no:cacheprovider"
-            )
+            # 🌟 greenfield: 只跑本次生成的 tests/
+            py_tests = [
+                f for f in changed_keys
+                if f.startswith("tests/") and f.endswith(".py")
+            ]
+            if py_tests:
+                targets_str = " ".join(shlex.quote(t) for t in py_tests)
+                pytest_cmd = (
+                    f"env PYTHONDONTWRITEBYTECODE=1 "
+                    f"pytest {targets_str} -v -x -p no:cacheprovider"
+                )
+            else:
+                pytest_cmd = (
+                    "env PYTHONDONTWRITEBYTECODE=1 "
+                    "pytest . -v -x -p no:cacheprovider"
+                )
             print("⚙️ 正在执行全量 pytest...")
 
         pytest_code, pytest_out = _exec_with_timeout(

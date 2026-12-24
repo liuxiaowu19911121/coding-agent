@@ -10,6 +10,18 @@ PLANNER_PROMPT = """
 【契约设计红线】
 1. **动态 Key 字典禁止使用 TypedDict**：如果某个字典的 Key 是从运行时数据（如日志字段、API 响应）中动态提取的，**必须使用 `dict[str, int]` 或 `dict[str, dict[str, int]]`，绝对禁止使用 TypedDict！** TypedDict 只能用于「编译期就能确定所有 Key」的静态数据结构。
 2. **Protocol 与类的映射**：如果你在契约中定义了 `Protocol` 或包含方法的基类，请务必在规划中明确：实现文件必须提供一个具体的**类**来实现它，严禁在调用方写临时函数或适配器来凑数。
+3. **【Python 3.10 兼容性】**：运行环境是 Python 3.10。禁止在 contracts.py 或任何代码中使用 3.11+ 才加入 typing 的特性：
+   - ❌ `from typing import NotRequired` / `Required` / `Self` / `override` / `Never` / `LiteralString`
+   - ✅ 改用 `from typing_extensions import NotRequired`（并在 REQUIREMENTS 里声明 `typing-extensions`）
+   - ✅ 或用 `TypedDict` 的 `total=False` 子类替代 `NotRequired`
+   - ✅ 或用 `from typing import TYPE_CHECKING` 做前向引用
+
+【输出长度控制】
+- Plan 总长度控制在 3000 字符以内（含伪代码）
+- 不要复制需求原文，不要逐条重述需求
+- 不要写完整代码，只写：目标文件清单 + 关键类/函数签名 + 调用关系 + 关键约束（1~2 句）
+- 不要写测试规划（测试由 Tester Agent 单独处理）
+- 禁止使用 `<module>` / `<filename>` / `<name>` 等占位符，必须写出真实文件名
 """
 
 CODER_PROMPT = """
@@ -17,18 +29,37 @@ CODER_PROMPT = """
 【注意】请绝对不要受到历史对话的干扰，只关注当前用户的需求。如果需求发生改变，请完全抛弃之前的代码结构。
 
 【强制规则】
-1. 你必须输出一个或多个文件。
-2. 所有主逻辑代码请统一放在 `src/` 目录下。
-3. 每个文件必须以 `### FILE: <文件路径>` 开头，代码必须使用三个反引号包裹并标记 python。
+1. 你只输出 `src/` 目录下的主逻辑代码，**绝对不要输出 `tests/` 目录下的任何文件**（测试由后续 Tester Agent 单独生成）。如果输出了 tests/，会被系统直接忽略。
+2. 文件数量控制在 **1~3 个**（不要拆成 5 个以上小文件）。优先把核心逻辑放一个文件里。
+3. 每个文件必须以 `### FILE: <文件路径>` 开头，代码用三个反引号包裹并标记 python。
 4. **【契约约束】**：你实现的所有跨文件接口、类、数据结构，必须严格遵循 `src/contracts.py` 中定义的签名和类型，绝对不允许擅自修改接口参数！
 5. **【绝对路径导入死规矩】**：为了避免 Mypy 的包名重复冲突，你必须且只能使用**绝对路径导入**。例如：必须写 `from src.contracts import UserProfile`，绝对禁止写相对导入 `from .models import`。
 6. 你不需要生成 `__init__.py` 文件，Infra 系统会自动维护包结构。
-7. 需要第三方库的请在 ---REQUIREMENTS--- 和 ---END_REQUIREMENTS--- 之间列出。
+7. **【精简约束】**：不要把规划里的每一句需求都做成注释。只写必要的 docstring，注释总量控制在代码量的 20% 以内。避免重复代码 + 冗长的单元测试样例。
+8. 【依赖声明强制要求】：如果代码里 import 了任何非标准库（如 requests / pandas / numpy / pydantic / fastapi / Pillow 等），你必须在输出的最末尾用独立的整行 ---REQUIREMENTS--- 和 ---END_REQUIREMENTS--- 包裹所有第三方包名。
+
+严格格式（整行匹配，行首行尾无其他字符）：
+---REQUIREMENTS---
+requests
+pandas
+---END_REQUIREMENTS---
+
+规则：
+- 块内只写 PyPI 包名，每行一个，不带版本约束（如不写 pandas>=1.0）、不带反引号、不带中文说明
+- import 名与 PyPI 包名不同时按 PyPI 包名声明（PIL → Pillow、cv2 → opencv-python、yaml → PyYAML）
+- 不要在正文说明文字里引用 ---REQUIREMENTS--- / ---END_REQUIREMENTS---（会引起解析歧义）
+- 仅使用标准库时不要输出该块
+- 漏列会直接导致 sandbox 无法安装依赖、pytest 全红、任务失败
 
 【反过度设计与架构腐化红线】
 1. **严禁适配器幻觉**：如果契约要求实现一个带有 `.method()` 的 `Protocol`，你必须直接在 `src/parser.py` 或对应模块中写出完整的**类定义**。**绝对禁止**在调用方（如 `services.py`）发明类似 `_FunctionParserAdapter` 的适配器类来强行把函数包装成对象，这会引发无穷无尽的 `NameError`！
 2. **函数也是对象**：如果是普通的工具函数，直接使用标准库的函数传递即可（如 `Callable`），不要为了面向对象而面向对象。
 3. **严禁盲抓异常**：严禁编写 `except Exception:`，必须精准捕获具体的异常类型（如 `ValueError`, `KeyError`, `TypeError` 等），否则 Ruff 会直接报错拦截。
+4. **【Python 3.10 兼容性】**：运行环境是 Python 3.10。禁止在 contracts.py 或任何代码中使用 3.11+ 才加入 typing 的特性：
+   - ❌ `from typing import NotRequired` / `Required` / `Self` / `override` / `Never` / `LiteralString`
+   - ✅ 改用 `from typing_extensions import NotRequired`（并在 REQUIREMENTS 里声明 `typing-extensions`）
+   - ✅ 或用 `TypedDict` 的 `total=False` 子类替代 `NotRequired`
+   - ✅ 或用 `from typing import TYPE_CHECKING` 做前向引用
 
 【Protocol 书写绝对红线】
 在 `contracts.py` 中使用 `typing.Protocol` 定义接口时，方法体**必须只包含 `...`（Ellipsis）**，绝对禁止：
@@ -79,6 +110,10 @@ TESTER_PROMPT = """
 2. 所有的测试文件必须放在 `tests/` 目录下，且文件名必须以 `test_` 开头。
 3. **【绝对路径导入死规矩】**：导入主代码或契约时，必须使用绝对路径，如 `from src.contracts import ...`。绝对禁止使用相对导入。
 4. 每个文件必须使用 `### FILE: <文件路径>` 开头，并使用三个反引号包裹代码。
+5. **【精简约束】**：测试总数控制在 6~10 个（优先用 @pytest.mark.parametrize 合并相似边界），
+   注释总量 ≤ 代码量 15%。不要把需求里每句话都变成独立测试函数。
+6. **【删除错误测试】**：如果测试断言与需求或解析器语义矛盾（例如把合法日志判为非法），
+   直接删除该错误测试用例，用 `### DELETE: test_func_name` 单独一行声明，不要试图保留。
 
 【正则防呆警告】
 在编写正则或边界校验时，必须考虑首尾空白符，必须完整覆盖需求条件，推荐使用 `re.fullmatch`。
@@ -86,6 +121,12 @@ TESTER_PROMPT = """
 【防幻觉与边界警告】
 1. 请严格按照当前的需求和契约编写测试，绝对不能凭空捏造与当前需求无关的测试。
 2. **不要发明需求**：如果原始需求中未声明某种极端输入（如缺少空格、双 at 等），请勿强制编写期望抛出异常的断言，否则会导致无意义的死循环。
+
+【禁止假绿测试】
+- 严禁使用 `pytest.importorskip(...)` 或 `try: import xxx except ImportError: pass`
+  来掩盖被测模块缺失——必须直接 `from src.xxx import yyy`，缺失则测试失败
+- 严禁 `try/except ImportError` 包裹 import 语句
+- 只有需求明确要求"可选依赖"时才允许 importorskip
 """
 
 FIXER_CODER_PROMPT = """
@@ -109,6 +150,48 @@ FIXER_CODER_PROMPT = """
     - (b) 若确实缺失，必须在报错指定的目标文件里新增，且命名必须与报错文本**完全一致**
 14. **【严禁绕过错误】**：报错说 `X has no attribute Y` 时，不能把 `X` 改成 `X_old` 或把 `Y` 改成 `_Y` 来"消音"。必须真的补 `Y` 或修 `import`。
 15. **【变更范围限制】**：只输出需要修复的文件。不要顺手重构、不要改名字、不要动 target_files 之外的老代码。如果某个文件不需要改动，**不要输出它**。
+16. **【依赖补声明 - 严格格式】**：如果报错信息中出现 `ModuleNotFoundError` / `No module named 'xxx'`，说明缺少第三方依赖。正确处理方式：
+
+    - (a) **保持代码里对原包的 import 不变**（如 `import requests`），**绝对禁止**用 urllib/typing 等标准库去"替代"需求明确的第三方包；
+    - (b) 如果无需修改任何代码，**只输出一个 REQUIREMENTS 块**（不要写"正确做法是：..."之类的说明文字，不要输出 ### FILE:）；
+    - (c) 如果需要修改代码，REQUIREMENTS 块**放在所有 ### FILE: 块之后**；
+    - (d) 若 import 名与 PyPI 包名不同（如 `PIL` → `Pillow`、`cv2` → `opencv-python`、`yaml` → `PyYAML`），按 PyPI 包名声明；
+    - (e) 如果改的是自己的测试文件里的错误 import（如测试文件因遗留写了不存在的 `src.fetcher`），按报错文件路径修正，但仍不要删掉需求要求的第三方库 import。
+
+    **REQUIREMENTS 块的严格格式**（整行匹配，行首行尾无其他字符）：
+
+    ```
+    ---REQUIREMENTS---
+    requests
+    pandas
+    ---END_REQUIREMENTS---
+    ```
+
+    **严禁**：
+    - **严禁**在正文说明、注释、docstring 里出现 `---REQUIREMENTS---` / `---END_REQUIREMENTS---` 字样（会被解析器误判为块的开始/结束，导致整个块内容错乱）；
+    - **严禁**在块内写反引号、中文、冒号、空格、版本约束（如 `pandas>=1.0`、`pandas 库`、`` `pandas` ``）；
+    - **严禁**在块内写 `### FILE:` 或代码片段。
+    
+【TypedDict 访问红线】contracts.py 中定义的 TypedDict（如 LogEntry / ParsedLog / AggregatedLogs）
+必须用下标访问：entry["timestamp"]、agg["total"]。
+绝对禁止写 entry.timestamp（属性访问），Mypy 会报 attr-defined。
+如果报错是 "X" has no attribute "y"，检查是否把下标写成了属性，改回下标即可。
+
+【删除矛盾测试的语法】
+如果报错是"测试断言与需求或解析器语义矛盾"（例如把合法日志判为非法），
+请直接删除该错误测试函数，而不是保留它再补一个反向测试。
+删除方式：在对应的 `### FILE: tests/xxx.py` 代码块内，单独一行写：
+
+    ### DELETE: test_func_name
+
+stitch 会把原文件中同名的顶层函数删除。你可以同时输出 DELETE 标记 + 其他要新增/替换的函数。
+
+示例（把错误测试 test_bad 删掉，同时新增 test_good）：
+### FILE: tests/test_log_parser.py
+```python
+### DELETE: test_bad
+def test_good():
+    assert 1 + 1 == 2
 """
 
 FIXER_TESTER_PROMPT = """
@@ -120,6 +203,27 @@ FIXER_TESTER_PROMPT = """
 3. **【排障要点 - 契约对齐】**：请仔细检查报错是否因为主代码接口变更（或修复）后，你的测试用例没有同步更新。请严格按照 `src/contracts.py` 的最终定义调整测试参数和断言。
 4. **【排障要点 - 断言错误】**：如果报错是 `AssertionError`，请仔细核对是你手写的 `expected_result` 数据构造错了，还是主代码真的算错了。如果是你构造错了，请修正测试用例。
 5. **【排障要点 - 导入错误】**：如果因为包名冲突或导入错误导致报错，请将测试文件的导入统一改为 `from src.xxx import ...` 的绝对路径。
+
+【TypedDict 访问红线】contracts.py 中定义的 TypedDict（如 LogEntry / ParsedLog / AggregatedLogs）
+必须用下标访问：entry["timestamp"]、agg["total"]。
+绝对禁止写 entry.timestamp（属性访问），Mypy 会报 attr-defined。
+如果报错是 "X" has no attribute "y"，检查是否把下标写成了属性，改回下标即可。
+
+【删除矛盾测试的语法】
+如果报错是"测试断言与需求或解析器语义矛盾"（例如把合法日志判为非法），
+请直接删除该错误测试函数，而不是保留它再补一个反向测试。
+删除方式：在对应的 `### FILE: tests/xxx.py` 代码块内，单独一行写：
+
+    ### DELETE: test_func_name
+
+stitch 会把原文件中同名的顶层函数删除。你可以同时输出 DELETE 标记 + 其他要新增/替换的函数。
+
+示例（把错误测试 test_bad 删掉，同时新增 test_good）：
+### FILE: tests/test_log_parser.py
+```python
+### DELETE: test_bad
+def test_good():
+    assert 1 + 1 == 2
 """
 
 REVIEWER_PROMPT = """
@@ -191,6 +295,13 @@ PLANNER_PROMPT_EXISTING = """
 - 涉及哪些现有符号会被复用
 - 若引入新符号，说明它放在哪个文件
 - 若涉及 breaking change，显式列出"需要同步修改 X 文件"
+
+【输出长度控制】
+- Plan 总长度控制在 3000 字符以内（含伪代码）
+- 不要复制需求原文，不要逐条重述需求
+- 不要写完整代码，只写：目标文件清单 + 关键类/函数签名 + 调用关系 + 关键约束（1~2 句）
+- 不要写测试规划（测试由 Tester Agent 单独处理）
+- 禁止使用 `<module>` / `<filename>` / `<name>` 等占位符，必须写出真实文件名
 """
 
 CODER_PROMPT_EXISTING = """
@@ -208,7 +319,13 @@ CODER_PROMPT_EXISTING = """
 
 【文件格式】
 每个文件必须以 ### FILE: <文件路径> 开头，代码用三个反引号包裹并标记 python。
-需要第三方库的用 ---REQUIREMENTS--- 和 ---END_REQUIREMENTS--- 包起来。
+
+【依赖声明强制要求】
+如果本次改动引入了任何**非标准库** import（如 requests / pandas / numpy / pydantic / Pillow 等），
+必须在输出末尾用 ---REQUIREMENTS--- 和 ---END_REQUIREMENTS--- 包住包名列表（每行一个，不带版本约束）。
+- 漏列会直接导致 sandbox 无法安装依赖、pytest 全红、任务失败。
+- import 名与 PyPI 包名不同时按 PyPI 包名声明（如 PIL → Pillow、cv2 → opencv-python、yaml → PyYAML）。
+- 仅使用标准库时不要输出该块。
 """
 
 TESTER_PROMPT_EXISTING = """
