@@ -1,20 +1,30 @@
 # tasks.py
 import os
 import sys
-import re
-import hashlib
-import json
+
 import redis
-
 from celery import Celery
-from file_store import LazyFileStore
-from repo_index import RepoIndex
 from dotenv import load_dotenv
-
 
 load_dotenv()
 
-# ---- Day 1: runtime paths / state ----
+_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+app = Celery('agent_tasks', broker='redis://localhost:6379/0', backend='redis://localhost:6379/0')
+app.conf.update(
+    worker_concurrency=2,
+    worker_prefetch_multiplier=1,
+    task_acks_late=True,
+    worker_reject_on_worker_lost=True,
+)
+app.conf.broker_transport_options = {
+    'visibility_timeout': 600,
+    'on_message_resume': True,
+}
+
+# ---- re-export: runtime ----
 from runtime.paths import HOST_WORKSPACES_ROOT, TRACES_DIR
 from runtime.state import AgentState
 from runtime.handlers import (
@@ -29,7 +39,7 @@ from runtime.handlers import (
     handle_reviewing,
 )
 
-# ---- Day 1: tools 模块 ----
+# ---- re-export: tools ----
 from tools import llm as _llm_mod
 from tools import sandbox as _sandbox_mod
 from tools import error_signature as _error_sig_mod
@@ -40,7 +50,6 @@ from tools import repo_tools as _repo_tools_mod
 from tools import stitch as _stitch_mod
 from tools import trace as _trace_mod
 
-# ---- Day 1: 兼容 re-export（tests / scripts / executors/native 仍从 tasks import）----
 LIGHT_MODEL = _llm_mod.LIGHT_MODEL
 HEAVY_MODEL = _llm_mod.HEAVY_MODEL
 client = _llm_mod.client
@@ -51,8 +60,6 @@ _select_fallback = _llm_mod._select_fallback
 
 
 def call_llm(system_prompt, user_content, trace, span_name, model=None, max_tokens=4096):
-    """兼容 wrapper：把 tasks 模块全局传入 tools.llm.call_llm，
-    保证 monkeypatch tasks._select_model / tasks.client 仍生效。"""
     return _llm_mod.call_llm(
         system_prompt, user_content, trace, span_name,
         model=model, max_tokens=max_tokens,
@@ -129,27 +136,7 @@ def _export_trace(trace, state, status, task_id, extra=None):
     )
 
 
-# 🌟 修复：Celery Worker 延迟导入 executors 时找不到项目根目录
-_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-if _PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, _PROJECT_ROOT)
-app = Celery('agent_tasks', broker='redis://localhost:6379/0', backend='redis://localhost:6379/0')
-app.conf.update(
-    worker_concurrency=2,
-    worker_prefetch_multiplier=1,
-    task_acks_late=True,
-    worker_reject_on_worker_lost=True,
-)
-app.conf.broker_transport_options = {
-    # 🌟 修复: 单任务可能跑 3~5 分钟（多次 EVALUATING/FIXING 循环 + 复杂 greenfield）
-    # visibility_timeout 120s 太小，会导致 Celery 重投消息 → 双 worker 竞态
-    # 建议 600s（10 分钟），配合 ack_late 保证长期运行不重投
-    'visibility_timeout': 600,
-    'on_message_resume': True,
-}
-
-
-# ================= Celery 任务入口 =================
+# ---- Celery 入口 ----
 redis_client = redis.Redis(host='localhost', port=6379, db=1, decode_responses=True)
 
 from locks import LockTimeoutError, RedisProjectLock

@@ -1,0 +1,1 @@
+本次 delta 负值由 3 条绿地 + 1 条存量轮的 LLM 空输出/未收敛导致；trace 证据（out=8192 + output_digest=e3b0...）；非重构 bug；字段/span/审计字段正常。

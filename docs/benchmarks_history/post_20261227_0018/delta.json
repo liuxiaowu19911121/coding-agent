@@ -1,0 +1,116 @@
+
+=== 绿地 Benchmark 对比 (latest: bench_post_20261227_0018_gf) ===
+  success_rate                84.6% ->      76.9%   delta: -7.7%
+  patch_apply_rate            84.6% ->      76.9%   delta: -7.7%
+  regression_free_rate        84.6% ->      76.9%   delta: -7.7%
+  avg_attempts                 1.92 ->       1.54   delta: -0.38
+  tokens_in                  166100 ->     128249   delta: -37851
+  tokens_out                 296815 ->     202809   delta: -94006
+  avg_ms                  124025.92 ->   71128.08   delta: -52897.85
+  p95_ms                     218429 ->     172493   delta: -45936
+  error_type_counts:
+    ENV_ERROR              0 -> 1
+    LLM_HALLUCINATION      2 -> 1
+    PIPELINE_FAILED        0 -> 1
+
+=== 存量多轮 Benchmark 对比 (latest: iter_post_20261227_0018_ex) ===
+  round_success_rate           100.0% ->      93.3%   delta: -6.7%
+  round_pytest_pass_rate       100.0% ->      93.3%   delta: -6.7%
+  regressions_introduced            0 ->          0   delta: 0
+  avg_attempts                   1.33 ->       1.60   delta: 0.27
+  tokens_in                    221448 ->     187968   delta: -33480
+  tokens_out                   214556 ->     208265   delta: -6291
+  avg_ms                     87782.27 ->   74169.47   delta: -13612.80
+{
+  "greenfield": {
+    "bench_dir": "/home/ubuntu/.coding_agent_cache/benchmarks/bench_post_20261227_0018_gf",
+    "success_rate": {
+      "baseline": 0.8461538461538461,
+      "latest": 0.7692307692307693,
+      "delta": -0.07692307692307687
+    },
+    "patch_apply_rate": {
+      "baseline": 0.8461538461538461,
+      "latest": 0.7692307692307693,
+      "delta": -0.07692307692307687
+    },
+    "regression_free_rate": {
+      "baseline": 0.8461538461538461,
+      "latest": 0.7692307692307693,
+      "delta": -0.07692307692307687
+    },
+    "avg_attempts": {
+      "baseline": 1.9230769230769231,
+      "latest": 1.5384615384615385,
+      "delta": -0.3846153846153846
+    },
+    "tokens_in": {
+      "baseline": 166100,
+      "latest": 128249,
+      "delta": -37851
+    },
+    "tokens_out": {
+      "baseline": 296815,
+      "latest": 202809,
+      "delta": -94006
+    },
+    "avg_ms": {
+      "baseline": 124025.92307692308,
+      "latest": 71128.07692307692,
+      "delta": -52897.846153846156
+    },
+    "p95_ms": {
+      "baseline": 218429,
+      "latest": 172493,
+      "delta": -45936
+    },
+    "error_type_counts": {
+      "baseline": {
+        "LLM_HALLUCINATION": 2
+      },
+      "latest": {
+        "LLM_HALLUCINATION": 1,
+        "ENV_ERROR": 1,
+        "PIPELINE_FAILED": 1
+      }
+    }
+  },
+  "iterative": {
+    "iter_dir": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_post_20261227_0018_ex",
+    "round_success_rate": {
+      "baseline": 1.0,
+      "latest": 0.9333333333333333,
+      "delta": -0.06666666666666665
+    },
+    "round_pytest_pass_rate": {
+      "baseline": 1.0,
+      "latest": 0.9333333333333333,
+      "delta": -0.06666666666666665
+    },
+    "regressions_introduced": {
+      "baseline": 0,
+      "latest": 0,
+      "delta": 0
+    },
+    "avg_attempts": {
+      "baseline": 1.3333333333333333,
+      "latest": 1.6,
+      "delta": 0.26666666666666683
+    },
+    "tokens_in": {
+      "baseline": 221448,
+      "latest": 187968,
+      "delta": -33480
+    },
+    "tokens_out": {
+      "baseline": 214556,
+      "latest": 208265,
+      "delta": -6291
+    },
+    "avg_ms": {
+      "baseline": 87782.26666666666,
+      "latest": 74169.46666666666,
+      "delta": -13612.800000000003
+    }
+  }
+}

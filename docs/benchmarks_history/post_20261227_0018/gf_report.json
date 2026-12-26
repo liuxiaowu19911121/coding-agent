@@ -1,0 +1,725 @@
+{
+  "run_id": "post_20261227_0018_gf",
+  "generated_at": "2026-12-27T00:34:09",
+  "summary": {
+    "total": 13,
+    "success": 10,
+    "failed": 3,
+    "success_rate": 0.7692307692307693,
+    "patch_apply_rate": 0.7692307692307693,
+    "regression_free_rate": 0.7692307692307693,
+    "avg_attempts": 1.5384615384615385,
+    "total_tokens_in": 128249,
+    "total_tokens_out": 202809,
+    "avg_ms": 71128.07692307692,
+    "p95_ms": 172493,
+    "hallucination_tasks": 0,
+    "circuit_breaker_tasks": 0,
+    "error_type_counts": {
+      "LLM_HALLUCINATION": 1,
+      "ENV_ERROR": 1,
+      "PIPELINE_FAILED": 1
+    }
+  },
+  "aggregate": {
+    "total_tasks": 13,
+    "success_tasks": 10,
+    "failed_tasks": 3,
+    "success_rate": 0.7692307692307693,
+    "by_status": {
+      "SUCCESS": 10,
+      "FAILED": 3
+    },
+    "by_error_type": {
+      "LLM_HALLUCINATION": 1,
+      "ENV_ERROR": 1,
+      "PIPELINE_FAILED": 1
+    },
+    "by_mode": {
+      "greenfield": 13
+    },
+    "by_project": {},
+    "tokens": {
+      "total_in": 128249,
+      "total_out": 202809,
+      "by_model": {
+        "deepseek-flash": {
+          "in": 128249,
+          "out": 202809
+        }
+      },
+      "by_role": {
+        "Planner": {
+          "in": 9682,
+          "out": 24773
+        },
+        "Coder": {
+          "in": 35737,
+          "out": 49461
+        },
+        "Tester": {
+          "in": 15031,
+          "out": 24715
+        },
+        "Reviewer": {
+          "in": 30107,
+          "out": 38358
+        },
+        "Fixer_Code": {
+          "in": 22459,
+          "out": 24860
+        },
+        "Fixer_Test": {
+          "in": 15233,
+          "out": 40642
+        }
+      }
+    },
+    "latency": {
+      "total_ms": 924665,
+      "avg_ms": 71128.07692307692,
+      "p50_ms": 47026,
+      "p95_ms": 172493,
+      "max_ms": 200782
+    },
+    "attempts": {
+      "avg": 1.5384615384615385,
+      "max": 4
+    },
+    "hallucination_tasks": 0,
+    "committed_tasks": 0
+  },
+  "tasks": [
+    {
+      "spec_id": "greenfield_parse_user_log",
+      "ts": "2026-12-27T00:18:49",
+      "task_id": "8b881ef0-ec2c-4dd4-99d3-3cc0d569483f",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 1,
+      "total_ms": 19497,
+      "total_input_tokens": 5670,
+      "total_output_tokens": 4761,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 5670,
+          "out": 4761
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 671,
+          "out": 1608
+        },
+        "Coder": {
+          "in": 2216,
+          "out": 483
+        },
+        "Tester": {
+          "in": 1048,
+          "out": 1317
+        },
+        "Reviewer": {
+          "in": 1735,
+          "out": 1353
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 4253,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 6,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": ".............s.........                                                  [100%]\n22 passed, 1 skipped in 0.03s\n"
+    },
+    {
+      "spec_id": "greenfield_fetch_weather",
+      "ts": "2026-12-27T00:22:10",
+      "task_id": "68fe4f4a-f418-4dfc-9de7-3ac9bfc424fb",
+      "status": "FAILED",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "FAILED",
+      "attempt": 4,
+      "total_ms": 200782,
+      "total_input_tokens": 22348,
+      "total_output_tokens": 41343,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 22348,
+          "out": 41343
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 607,
+          "out": 1470
+        },
+        "Coder": {
+          "in": 2255,
+          "out": 1619
+        },
+        "Tester": {
+          "in": 1159,
+          "out": 2562
+        },
+        "Reviewer": {
+          "in": 2130,
+          "out": 4749
+        },
+        "Fixer_Code": {
+          "in": 9906,
+          "out": 7026
+        },
+        "Fixer_Test": {
+          "in": 6291,
+          "out": 23917
+        }
+      },
+      "error_type": "LLM_HALLUCINATION",
+      "committed": false,
+      "patch_length": 0,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 0,
+      "patch_applied": false,
+      "regression_passed": false,
+      "eval_error": "",
+      "eval_pytest_tail": ""
+    },
+    {
+      "spec_id": "greenfield_find_kth_largest",
+      "ts": "2026-12-27T00:22:58",
+      "task_id": "f3ecff49-d376-433d-9288-b2db8e5cad43",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 2,
+      "total_ms": 47026,
+      "total_input_tokens": 7446,
+      "total_output_tokens": 11033,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 7446,
+          "out": 11033
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 608,
+          "out": 1306
+        },
+        "Coder": {
+          "in": 2493,
+          "out": 1358
+        },
+        "Tester": {
+          "in": 1211,
+          "out": 973
+        },
+        "Fixer_Test": {
+          "in": 1355,
+          "out": 1252
+        },
+        "Reviewer": {
+          "in": 1779,
+          "out": 6144
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 4893,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 6,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": "................                                                         [100%]\n16 passed in 0.03s\n"
+    },
+    {
+      "spec_id": "greenfield_aggregate_logs",
+      "ts": "2026-12-27T00:23:33",
+      "task_id": "263b76e3-b324-4354-9768-af261860b7d7",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 1,
+      "total_ms": 35051,
+      "total_input_tokens": 6676,
+      "total_output_tokens": 8714,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 6676,
+          "out": 8714
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 862,
+          "out": 1295
+        },
+        "Coder": {
+          "in": 2467,
+          "out": 1563
+        },
+        "Tester": {
+          "in": 1281,
+          "out": 2661
+        },
+        "Reviewer": {
+          "in": 2066,
+          "out": 3195
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 4629,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 6,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": "................                                                         [100%]\n16 passed in 0.04s\n"
+    },
+    {
+      "spec_id": "greenfield_lru_cache",
+      "ts": "2026-12-27T00:24:23",
+      "task_id": "f83b6018-0937-4cf3-8254-fe3e2a5b17f4",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 1,
+      "total_ms": 49045,
+      "total_input_tokens": 7161,
+      "total_output_tokens": 12835,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 7161,
+          "out": 12835
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 773,
+          "out": 1936
+        },
+        "Coder": {
+          "in": 2575,
+          "out": 3105
+        },
+        "Tester": {
+          "in": 1557,
+          "out": 2118
+        },
+        "Reviewer": {
+          "in": 2256,
+          "out": 5676
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 5964,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 6,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": ".............                                                            [100%]\n13 passed in 0.03s\n"
+    },
+    {
+      "spec_id": "greenfield_user_analytics",
+      "ts": "2026-12-27T00:27:15",
+      "task_id": "993b8775-a8b5-4f3c-8f4f-170e13eaf8f3",
+      "status": "FAILED",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "FAILED",
+      "attempt": 2,
+      "total_ms": 172493,
+      "total_input_tokens": 20912,
+      "total_output_tokens": 34974,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 20912,
+          "out": 34974
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 786,
+          "out": 1616
+        },
+        "Coder": {
+          "in": 2174,
+          "out": 1333
+        },
+        "Tester": {
+          "in": 1217,
+          "out": 3160
+        },
+        "Reviewer": {
+          "in": 5036,
+          "out": 4289
+        },
+        "Fixer_Code": {
+          "in": 8605,
+          "out": 16384
+        },
+        "Fixer_Test": {
+          "in": 3094,
+          "out": 8192
+        }
+      },
+      "error_type": "ENV_ERROR",
+      "committed": false,
+      "patch_length": 0,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 0,
+      "patch_applied": false,
+      "regression_passed": false,
+      "eval_error": "",
+      "eval_pytest_tail": ""
+    },
+    {
+      "spec_id": "greenfield_cart",
+      "ts": "2026-12-27T00:27:58",
+      "task_id": "579e3b17-4cf0-4d2a-868a-2988123128e5",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 1,
+      "total_ms": 42345,
+      "total_input_tokens": 6177,
+      "total_output_tokens": 11833,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 6177,
+          "out": 11833
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 776,
+          "out": 3119
+        },
+        "Coder": {
+          "in": 2243,
+          "out": 6510
+        },
+        "Tester": {
+          "in": 1154,
+          "out": 1314
+        },
+        "Reviewer": {
+          "in": 2004,
+          "out": 890
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 5152,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 8,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": "...............                                                          [100%]\n15 passed in 0.03s\n"
+    },
+    {
+      "spec_id": "greenfield_nginx_log",
+      "ts": "2026-12-27T00:29:07",
+      "task_id": "fb0a1b69-52c6-47fd-ad6b-6d5090fa9095",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 1,
+      "total_ms": 69159,
+      "total_input_tokens": 9816,
+      "total_output_tokens": 17363,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 9816,
+          "out": 17363
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 818,
+          "out": 1976
+        },
+        "Coder": {
+          "in": 5050,
+          "out": 11340
+        },
+        "Tester": {
+          "in": 1507,
+          "out": 1572
+        },
+        "Reviewer": {
+          "in": 2441,
+          "out": 2475
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 6046,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 4,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": "..............                                                           [100%]\n14 passed in 0.02s\n"
+    },
+    {
+      "spec_id": "greenfield_sales_processor",
+      "ts": "2026-12-27T00:31:20",
+      "task_id": "07734b20-9d03-40b2-9ed0-440e59ec382f",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 3,
+      "total_ms": 121987,
+      "total_input_tokens": 17681,
+      "total_output_tokens": 18886,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 17681,
+          "out": 18886
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 748,
+          "out": 1698
+        },
+        "Coder": {
+          "in": 2453,
+          "out": 1811
+        },
+        "Tester": {
+          "in": 1186,
+          "out": 1420
+        },
+        "Reviewer": {
+          "in": 4853,
+          "out": 5226
+        },
+        "Fixer_Code": {
+          "in": 3948,
+          "out": 1450
+        },
+        "Fixer_Test": {
+          "in": 4493,
+          "out": 7281
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 7612,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 8,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": "..........................                                               [100%]\n26 passed in 0.33s\n"
+    },
+    {
+      "spec_id": "greenfield_user_registration",
+      "ts": "2026-12-27T00:32:02",
+      "task_id": "c2a95296-f37f-4ea7-a085-fc78b98017d3",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 1,
+      "total_ms": 41504,
+      "total_input_tokens": 7171,
+      "total_output_tokens": 8056,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 7171,
+          "out": 8056
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 735,
+          "out": 2074
+        },
+        "Coder": {
+          "in": 2408,
+          "out": 1577
+        },
+        "Tester": {
+          "in": 1608,
+          "out": 2324
+        },
+        "Reviewer": {
+          "in": 2420,
+          "out": 2081
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 7467,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 8,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": "...........................                                              [100%]\n27 passed in 0.04s\n"
+    },
+    {
+      "spec_id": "greenfield_api_client",
+      "ts": "2026-12-27T00:33:07",
+      "task_id": "b0633f12-cc47-4e97-8185-919080257baa",
+      "status": "FAILED",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "FAILED",
+      "attempt": 1,
+      "total_ms": 64848,
+      "total_input_tokens": 5744,
+      "total_output_tokens": 20030,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 5744,
+          "out": 20030
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 788,
+          "out": 3646
+        },
+        "Coder": {
+          "in": 4956,
+          "out": 16384
+        }
+      },
+      "error_type": "PIPELINE_FAILED",
+      "committed": false,
+      "patch_length": 0,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 0,
+      "patch_applied": false,
+      "regression_passed": false,
+      "eval_error": "",
+      "eval_pytest_tail": ""
+    },
+    {
+      "spec_id": "greenfield_event_handler",
+      "ts": "2026-12-27T00:33:34",
+      "task_id": "ef1dcfad-13a1-440b-8ce1-e55d6dba7716",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 1,
+      "total_ms": 27135,
+      "total_input_tokens": 5719,
+      "total_output_tokens": 6145,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 5719,
+          "out": 6145
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 785,
+          "out": 1754
+        },
+        "Coder": {
+          "in": 2187,
+          "out": 1494
+        },
+        "Tester": {
+          "in": 1100,
+          "out": 2097
+        },
+        "Reviewer": {
+          "in": 1647,
+          "out": 800
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 4017,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 12,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": "............                                                             [100%]\n12 passed in 0.03s\n"
+    },
+    {
+      "spec_id": "greenfield_payment_strategy",
+      "ts": "2026-12-27T00:34:09",
+      "task_id": "22d412d2-0d63-4477-b1d6-e81a1cae4986",
+      "status": "SUCCESS",
+      "mode": "greenfield",
+      "project_id": null,
+      "phase": "SUCCESS",
+      "attempt": 1,
+      "total_ms": 33793,
+      "total_input_tokens": 5728,
+      "total_output_tokens": 6836,
+      "per_model_tokens": {
+        "deepseek-flash": {
+          "in": 5728,
+          "out": 6836
+        }
+      },
+      "per_role_tokens": {
+        "Planner": {
+          "in": 725,
+          "out": 1275
+        },
+        "Coder": {
+          "in": 2260,
+          "out": 884
+        },
+        "Tester": {
+          "in": 1003,
+          "out": 3197
+        },
+        "Reviewer": {
+          "in": 1740,
+          "out": 1480
+        }
+      },
+      "error_type": null,
+      "committed": false,
+      "patch_length": 4387,
+      "fixer_hallucination_count": 0,
+      "baseline_tests_generated": false,
+      "changed_files_count": 8,
+      "patch_applied": true,
+      "regression_passed": true,
+      "eval_error": "",
+      "eval_pytest_tail": "......................                                                   [100%]\n22 passed in 0.03s\n"
+    }
+  ]
+}
