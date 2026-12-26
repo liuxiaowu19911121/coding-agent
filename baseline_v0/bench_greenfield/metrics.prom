@@ -7,37 +7,37 @@ agent_tasks_total{status="SUCCESS"} 11
 agent_tasks_by_mode_total{mode="greenfield"} 13
 # HELP agent_errors_total Total number of failed agent tasks by error_type.
 # TYPE agent_errors_total counter
-agent_errors_total{error_type="PIPELINE_FAILED"} 2
+agent_errors_total{error_type="LLM_HALLUCINATION"} 2
 # HELP agent_tokens_total Total LLM tokens by model, role and direction.
 # TYPE agent_tokens_total counter
-agent_tokens_total{direction="input",model="deepseek-flash"} 159354
-agent_tokens_total{direction="output",model="deepseek-flash"} 255804
-agent_tokens_total{direction="input",role="Coder"} 33648
-agent_tokens_total{direction="output",role="Coder"} 55402
-agent_tokens_total{direction="input",role="Fixer_Code"} 31233
-agent_tokens_total{direction="output",role="Fixer_Code"} 28299
-agent_tokens_total{direction="input",role="Fixer_Test"} 25020
-agent_tokens_total{direction="output",role="Fixer_Test"} 55788
+agent_tokens_total{direction="input",model="deepseek-flash"} 166100
+agent_tokens_total{direction="output",model="deepseek-flash"} 296815
+agent_tokens_total{direction="input",role="Coder"} 35801
+agent_tokens_total{direction="output",role="Coder"} 62043
+agent_tokens_total{direction="input",role="Fixer_Code"} 36296
+agent_tokens_total{direction="output",role="Fixer_Code"} 40234
+agent_tokens_total{direction="input",role="Fixer_Test"} 28500
+agent_tokens_total{direction="output",role="Fixer_Test"} 71815
 agent_tokens_total{direction="input",role="Planner"} 9682
-agent_tokens_total{direction="output",role="Planner"} 28650
-agent_tokens_total{direction="input",role="Reviewer"} 45392
-agent_tokens_total{direction="output",role="Reviewer"} 49569
-agent_tokens_total{direction="input",role="Tester"} 14379
-agent_tokens_total{direction="output",role="Tester"} 38096
+agent_tokens_total{direction="output",role="Planner"} 33137
+agent_tokens_total{direction="input",role="Reviewer"} 37964
+agent_tokens_total{direction="output",role="Reviewer"} 52504
+agent_tokens_total{direction="input",role="Tester"} 17857
+agent_tokens_total{direction="output",role="Tester"} 37082
 # HELP agent_task_duration_ms Agent task duration in milliseconds.
 # TYPE agent_task_duration_ms summary
-agent_task_duration_ms_sum 1004993
+agent_task_duration_ms_sum 1612337
 agent_task_duration_ms_count 13
-agent_task_duration_ms{quantile="0.5"} 60435
-agent_task_duration_ms{quantile="0.95"} 120392
-agent_task_duration_ms{quantile="1.0"} 209747
+agent_task_duration_ms{quantile="0.5"} 93340
+agent_task_duration_ms{quantile="0.95"} 218429
+agent_task_duration_ms{quantile="1.0"} 391632
 # HELP agent_task_attempts Agent task attempt count.
 # TYPE agent_task_attempts summary
-agent_task_attempts_sum 24
+agent_task_attempts_sum 25
 agent_task_attempts_count 13
 # HELP agent_hallucination_tasks_total Tasks that hit Fixer hallucination detector.
 # TYPE agent_hallucination_tasks_total counter
-agent_hallucination_tasks_total 3
+agent_hallucination_tasks_total 0
 # HELP agent_committed_tasks_total Tasks that successfully persisted to base.
 # TYPE agent_committed_tasks_total counter
 agent_committed_tasks_total 0

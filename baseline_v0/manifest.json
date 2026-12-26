@@ -1,33 +1,42 @@
 {
   "baseline": "baseline_v0",
-  "generated_at": "2026-12-26T00:23:58",
+  "generated_at": "2026-12-26T18:12:18",
   "model": "deepseek-flash",
   "suite_greenfield_sha256": "bedf122d05e9344d8a074dc5cb5e9dcb99a20946fd38bf7c48eea3c4d0610ddf",
   "suite_iterative_sha256": "5bcd2c6213c6b2c80c2e252148299c3a95910dffa371181ffeaf249bd251d921",
+  "ruff_toml_in_backups": [
+    "iter_existing/backup_project_logstats/.ruff.toml",
+    "iter_existing/backup_project_ordersvc/.ruff.toml",
+    "iter_existing/backup_project_ratelimit/.ruff.toml"
+  ],
   "files": {
     "BASELINE_v0.md": {
-      "sha256": "097f79be16736c5a90aa44ec0ef3310df3020dbcaed30e9f727fa56d73603c07",
-      "size": 1744
+      "sha256": "bd646dbe81ecd423b2e17ded1828e25779ace8c4115a1dfb56ee626eaaa5dbcf",
+      "size": 2101
     },
     "_metrics_snapshot.jsonl": {
-      "sha256": "9b25c43c72455337269635dadd251570cadb297e0a2972ef8c315c88a95c1945",
-      "size": 76376
+      "sha256": "1a1095e1964d5672df6840cbdb4471ed0ca725abeb93b6c904d14a2c135f1d01",
+      "size": 101231
     },
     "baseline_v0.json": {
-      "sha256": "48c6bae29c58d22ef6117fe5d5090018faeeb1e9d598d7c3342fa62f71caf5bc",
-      "size": 1607
+      "sha256": "7963dd69412f16a66dad51341dec908a4fdc8a23bf1a16cbb96bf3573a764e1f",
+      "size": 2442
     },
     "iter_existing/_iterations.jsonl": {
-      "sha256": "2bee04c5f2c62577dd370c882b36e397d261e0d6c9c9e2e256e664c77ff329d0",
-      "size": 23902
+      "sha256": "7cf66fe77068d58692630117b5ddad7a91f8bb5fcfda590487b93b2161e5bbef",
+      "size": 23940
     },
     "iter_existing/summary.json": {
-      "sha256": "790e2658ee680c49aaa2eae033f10f3d59977f60206c3cde7d54c8c6e28c0e18",
-      "size": 1822
+      "sha256": "a1b49f3137ec9f5c7b4e7d63179372b2dfc91ef0f5a9310c1afe6bbb2633374f",
+      "size": 1758
     },
     "iter_existing/summary.md": {
-      "sha256": "e718ed257134c8967f452e40167a02da39d71d239adf45a91117d7577cea16ce",
-      "size": 618
+      "sha256": "29f93ff2abc879e3a1a458250780d8872863ee0c0dae233d0bc1441320408096",
+      "size": 588
+    },
+    "iter_existing/backup_project_ratelimit/.ruff.toml": {
+      "sha256": "489095e7b47e74641cac2424a2c70705d6f3d01d1564ea67bcf29f13c2ec5283",
+      "size": 156
     },
     "iter_existing/backup_project_ratelimit/requirements.txt": {
       "sha256": "8004a972c3d5c274d8c808e8d8afe03b9aca8af8eebf3df4298f114d8008b754",
@@ -52,6 +61,10 @@
     "iter_existing/backup_project_ratelimit/tests/test_limiter.py": {
       "sha256": "52b9892de9e971ba89309937523a8dba230f946b56629bce84dd122befa80b7c",
       "size": 549
+    },
+    "iter_existing/backup_project_ordersvc/.ruff.toml": {
+      "sha256": "489095e7b47e74641cac2424a2c70705d6f3d01d1564ea67bcf29f13c2ec5283",
+      "size": 156
     },
     "iter_existing/backup_project_ordersvc/requirements.txt": {
       "sha256": "8004a972c3d5c274d8c808e8d8afe03b9aca8af8eebf3df4298f114d8008b754",
@@ -80,6 +93,10 @@
     "iter_existing/backup_project_ordersvc/tests/test_service.py": {
       "sha256": "0e8058f33864d54b8127b8344607618b6cecff50479ae2dd9ddd0e4e6fa6725e",
       "size": 583
+    },
+    "iter_existing/backup_project_logstats/.ruff.toml": {
+      "sha256": "489095e7b47e74641cac2424a2c70705d6f3d01d1564ea67bcf29f13c2ec5283",
+      "size": 156
     },
     "iter_existing/backup_project_logstats/requirements.txt": {
       "sha256": "8004a972c3d5c274d8c808e8d8afe03b9aca8af8eebf3df4298f114d8008b754",
@@ -114,20 +131,20 @@
       "size": 385
     },
     "bench_greenfield/_tasks.jsonl": {
-      "sha256": "c0176584a087cabac23cd51e429ce855d9b2e11b9be853625f65069f9cc30f09",
-      "size": 9794
+      "sha256": "5f1f3d87e70f57781b1f242d97c510174e0f0a4d2d7f315d5484086adaf1f82a",
+      "size": 11769
     },
     "bench_greenfield/metrics.prom": {
-      "sha256": "e4cc670ee4c860935e5d34ee8c69903cb08a42934d09009f98356b17408847d9",
-      "size": 2237
+      "sha256": "4e74cab48dd30ee609cec0c760626ce82d5a755436d5656c298cfc60d7c87e96",
+      "size": 2239
     },
     "bench_greenfield/report.json": {
-      "sha256": "10e61e1502889455c4c5158efa21f72ab526abcc579bced5660b26758476ebc1",
-      "size": 16480
+      "sha256": "1e02e6f61c7e9afc9d1f98eec9e8111c612f3ceb943b6960cb1b26f45a98208d",
+      "size": 18717
     },
     "bench_greenfield/summary.md": {
-      "sha256": "619d55f7ce233d76b5e400d4cc7f011f58a871fb60422d9b311f35714b943282",
-      "size": 318
+      "sha256": "16573a258f27e73b8cc8f44c99bd59d57c141395a90e6086808bf6c62e5c4665",
+      "size": 307
     }
   }
 }

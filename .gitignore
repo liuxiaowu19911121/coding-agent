@@ -20,3 +20,4 @@ venv/
 # 评测数据（绿地、存量）
 baseline_v0/iter_existing/backup_*/
 baseline_v0/**/__pycache__/
+baseline_v0/**/.pytest_cache/

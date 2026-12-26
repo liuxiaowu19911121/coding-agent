@@ -1,49 +1,47 @@
 {
-  "run_id": "iter_20261225_015205_a81537",
-  "generated_at": "2026-12-25T02:11:30",
+  "run_id": "baseline_v0_iter",
+  "generated_at": "2026-12-26T17:40:43",
   "totals": {
     "rounds_total": 15,
-    "rounds_success": 13,
-    "rounds_pytest_passed": 13,
-    "round_success_rate": 0.8666666666666667,
-    "round_pytest_pass_rate": 0.8666666666666667,
+    "rounds_success": 15,
+    "rounds_pytest_passed": 15,
+    "round_success_rate": 1.0,
+    "round_pytest_pass_rate": 1.0,
     "regressions_introduced": 0,
-    "total_tokens_in": 173137,
-    "total_tokens_out": 200158,
-    "avg_attempts": 1.6,
-    "avg_ms": 77082.86666666667,
-    "error_type_counts": {
-      "PIPELINE_FAILED": 2
-    }
+    "total_tokens_in": 221448,
+    "total_tokens_out": 214556,
+    "avg_attempts": 1.3333333333333333,
+    "avg_ms": 87782.26666666666,
+    "error_type_counts": {}
   },
   "per_role_tokens": {
     "Analyzer": {
-      "in": 9063,
-      "out": 4176
+      "in": 10266,
+      "out": 9650
     },
     "Planner": {
-      "in": 19884,
-      "out": 22267
+      "in": 25788,
+      "out": 22912
     },
     "Coder": {
-      "in": 31347,
-      "out": 40815
+      "in": 37361,
+      "out": 50264
     },
     "Tester": {
-      "in": 32193,
-      "out": 52676
+      "in": 40272,
+      "out": 43122
     },
     "Reviewer": {
-      "in": 44499,
-      "out": 36511
-    },
-    "Fixer_Code": {
-      "in": 20909,
-      "out": 14314
+      "in": 72736,
+      "out": 60042
     },
     "Fixer_Test": {
-      "in": 15242,
-      "out": 29399
+      "in": 17024,
+      "out": 21571
+    },
+    "Fixer_Code": {
+      "in": 18001,
+      "out": 6995
     }
   },
   "projects": [
@@ -52,14 +50,14 @@
       "rounds_total": 5,
       "rounds_run": 5,
       "rounds_success": 5,
-      "avg_attempts": 1.6
+      "avg_attempts": 1.2
     },
     {
       "project_id": "project_ordersvc",
       "rounds_total": 5,
       "rounds_run": 5,
-      "rounds_success": 3,
-      "avg_attempts": 2.0
+      "rounds_success": 5,
+      "avg_attempts": 1.6
     },
     {
       "project_id": "project_ratelimit",
@@ -70,8 +68,8 @@
     }
   ],
   "outputs": {
-    "iterations_jsonl": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_20261225_015205_a81537/_iterations.jsonl",
-    "summary_json": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_20261225_015205_a81537/summary.json",
-    "summary_md": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_20261225_015205_a81537/summary.md"
+    "iterations_jsonl": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_baseline_v0_existing/_iterations.jsonl",
+    "summary_json": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_baseline_v0_existing/summary.json",
+    "summary_md": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_baseline_v0_existing/summary.md"
   }
 }

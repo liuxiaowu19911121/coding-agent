@@ -1,26 +1,25 @@
-# Iterative Benchmark `iter_20261225_015205_a81537`
+# Iterative Benchmark `baseline_v0_iter`
 
 - rounds_total: 15
-- rounds_success: 13 (86.7%)
-- rounds_pytest_passed: 13 (86.7%)
+- rounds_success: 15 (100.0%)
+- rounds_pytest_passed: 15 (100.0%)
 - regressions_introduced: 0
-- tokens: in=173137 out=200158
-- avg_attempts: 1.60
-- avg_ms: 77083
+- tokens: in=221448 out=214556
+- avg_attempts: 1.33
+- avg_ms: 87782
 
 ## Error types
-- PIPELINE_FAILED: 2
 
 ## Projects
 - project_logstats: 5/5 rounds OK
-- project_ordersvc: 3/5 rounds OK
+- project_ordersvc: 5/5 rounds OK
 - project_ratelimit: 5/5 rounds OK
 
 ## Per-role tokens
-- Analyzer: in=9063 out=4176
-- Coder: in=31347 out=40815
-- Fixer_Code: in=20909 out=14314
-- Fixer_Test: in=15242 out=29399
-- Planner: in=19884 out=22267
-- Reviewer: in=44499 out=36511
-- Tester: in=32193 out=52676
+- Analyzer: in=10266 out=9650
+- Coder: in=37361 out=50264
+- Fixer_Code: in=18001 out=6995
+- Fixer_Test: in=17024 out=21571
+- Planner: in=25788 out=22912
+- Reviewer: in=72736 out=60042
+- Tester: in=40272 out=43122
