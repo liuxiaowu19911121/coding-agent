@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import hashlib
+
 from dotenv import load_dotenv
 from openai import OpenAI
 
@@ -52,6 +54,10 @@ def _select_fallback(primary: str) -> str | None:
     return None
 
 
+def _digest(s: str) -> str:
+    return hashlib.sha256(str(s).encode("utf-8")).hexdigest()[:16]
+
+
 def call_llm(
     system_prompt,
     user_content,
@@ -78,6 +84,8 @@ def call_llm(
         tracker.check_tokens(trace.total_prompt_tokens, trace.total_completion_tokens)
         tracker.check_duration()
 
+    input_digest = _digest(f"{system_prompt}\x00{user_content}")
+
     candidates = [model]
     fb = select_fallback(model)
     if fb:
@@ -87,6 +95,7 @@ def call_llm(
     for i, m in enumerate(candidates):
         span = Span(span_name)
         span.set_attribute("model", m)
+        span.set_attribute("input_digest", input_digest)
         if i > 0:
             span.set_attribute("fallback_from", model)
         try:
@@ -101,6 +110,7 @@ def call_llm(
                     temperature=0.1,
                     max_tokens=max_tokens,
                 )
+                completion = response.choices[0].message.content
                 trace.record_tokens(
                     response.usage.prompt_tokens,
                     response.usage.completion_tokens,
@@ -109,6 +119,11 @@ def call_llm(
                     "tokens",
                     f"in:{response.usage.prompt_tokens}, out:{response.usage.completion_tokens}",
                 )
+                span.set_attribute("output_digest", _digest(completion or ""))
+                span.set_attribute(
+                    "budget_used",
+                    f"in:{trace.total_prompt_tokens}, out:{trace.total_completion_tokens}",
+                )
             trace.add_span(span)
 
             if tracker is not None:
@@ -116,13 +131,21 @@ def call_llm(
                     trace.total_prompt_tokens, trace.total_completion_tokens
                 )
 
-            return response.choices[0].message.content
+            return completion
         except BudgetExceededError:
             span.set_attribute("error", "BudgetExceededError")
+            span.set_attribute(
+                "budget_used",
+                f"in:{trace.total_prompt_tokens}, out:{trace.total_completion_tokens}",
+            )
             trace.add_span(span)
             raise
         except Exception as e:
             span.set_attribute("error", type(e).__name__)
+            span.set_attribute(
+                "budget_used",
+                f"in:{trace.total_prompt_tokens}, out:{trace.total_completion_tokens}",
+            )
             trace.add_span(span)
             last_error = e
             if is_fallback_eligible(e) and i < len(candidates) - 1:
