@@ -16,3 +16,7 @@ venv/
 
 # 沙箱 / session 数据（禁止入库）
 *.log
+
+# 评测数据（绿地、存量）
+baseline_v0/iter_existing/backup_*/
+baseline_v0/**/__pycache__/

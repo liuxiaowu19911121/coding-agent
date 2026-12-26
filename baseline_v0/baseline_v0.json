@@ -1,0 +1,54 @@
+{
+  "baseline": "baseline_v0",
+  "frozen_at": "2026-12-25",
+  "model": "deepseek-flash",
+  "executor": "native_pipeline",
+  "greenfield_single_ref": {
+    "status": "SUCCESS",
+    "attempt": 1,
+    "reviewer_rounds": 2,
+    "total_ms": 124291,
+    "tokens_in": 18844,
+    "tokens_out": 34437,
+    "patch_length": 8246,
+    "changed_files": 6
+  },
+  "greenfield_benchmark_13": {
+    "total": 13,
+    "success": 11,
+    "failed": 2,
+    "success_rate": 0.8461538461538461,
+    "patch_apply_rate": 0.8461538461538461,
+    "regression_free_rate": 0.8461538461538461,
+    "avg_attempts": 1.8461538461538463,
+    "tokens_in": 159354,
+    "tokens_out": 255804,
+    "avg_ms": 77307.15384615384,
+    "p95_ms": 120392,
+    "hallucination_tasks": 3,
+    "circuit_breaker_tasks": 3,
+    "error_type_counts": {"PIPELINE_FAILED": 2},
+    "failed_cases": [
+      "greenfield_aggregate_logs (Coder_Init tail_outside_block)",
+      "greenfield_api_client (Coder_Init+Retry 8192 truncated)"
+    ]
+  },
+  "existing_iterative_15": {
+    "rounds_total": 15,
+    "rounds_success": 15,
+    "rounds_pytest_passed": 15,
+    "round_success_rate": 1.0,
+    "round_pytest_pass_rate": 1.0,
+    "regressions_introduced": 0,
+    "avg_attempts": 1.6,
+    "tokens_in": 173137,
+    "tokens_out": 200158,
+    "avg_ms": 77082.86666666667,
+    "error_type_counts": {},
+    "projects": [
+      {"project_id": "project_logstats", "rounds_success": 5, "rounds_total": 5},
+      {"project_id": "project_ordersvc", "rounds_success": 5, "rounds_total": 5},
+      {"project_id": "project_ratelimit", "rounds_success": 5, "rounds_total": 5}
+    ]
+  }
+}
