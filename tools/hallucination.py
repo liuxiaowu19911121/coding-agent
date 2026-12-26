@@ -1,4 +1,4 @@
-#hallucination.py
+# tools/hallucination.py
 import ast
 import re
 

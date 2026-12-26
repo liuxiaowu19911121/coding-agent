@@ -1,4 +1,4 @@
-#error_signature.py
+# tools/error_signature.py
 import re
 
 

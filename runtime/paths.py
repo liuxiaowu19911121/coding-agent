@@ -1,4 +1,4 @@
-#path.py
+# runtime/path.py
 import os
 
 HOST_WORKSPACES_ROOT = os.path.expanduser("~/.coding_agent_cache/workspaces")

@@ -1,4 +1,4 @@
-#stitch.py
+# tools/stitch.py
 from __future__ import annotations
 
 from ast_compressor import stitch_multi_files

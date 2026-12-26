@@ -1,4 +1,4 @@
-#patching.py
+# tools/patching.py
 from __future__ import annotations
 import re
 import difflib
