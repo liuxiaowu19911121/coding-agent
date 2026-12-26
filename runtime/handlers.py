@@ -30,64 +30,29 @@ from tools.repo_tools import _base_has_tests, _compute_affected_tests
 from tools.stitch import _stitch_and_apply
 from runtime.state import AgentState
 
+from agents.analyzer import analyze
+from agents.planner import plan_greenfield, plan_existing
+from agents.coder import _diagnose_coder_output, code_greenfield, code_existing
+from agents.tester import test_greenfield, test_existing
+from agents.reviewer import review_greenfield, review_existing
+from agents.fixer import fix_code, fix_test
+from agents.baseline_tester import generate_baseline_files
+
 
 def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
-    """
-    base 无测试时尝试生成基线测试。
-    - 生成 → 缝合到 state.files → 沙箱验证
-    - 验证通过：保留，state.baseline_tests_generated = True
-    - 验证失败：回滚（state.files / changed_files 恢复原样），返回 False
-    """
     print("🔧 尝试为无测试 base 生成基线测试...")
-
-    # 1. 输入：src/ 全部源码 + 符号清单
-    repo_map = RepoMapper(state.files, repo_index=state.repo_index)
-    inventory_lines = []
-    for mod_name, symbols in repo_map.module_symbols.items():
-        if not symbols:
-            continue
-        file_path = mod_name.replace(".", "/") + ".py"
-        inventory_lines.append(f"- {file_path}: {', '.join(symbols.keys())}")
-    inventory_str = "\n".join(inventory_lines)
-
-    src_files = {k: v for k, v in state.files.items() if k.startswith("src/")}
-    src_code_str = _files_to_str(src_files)
-
-    baseline_input = (
-        f"【现有代码库（src/）】\n{src_code_str}\n\n"
-        f"【符号清单】\n{inventory_str}"
-    )
-
-    # 2. LLM 生成
-    baseline_out = call_llm(
-        prompts.BASELINE_TESTER_PROMPT,
-        baseline_input,
-        trace,
-        "Baseline_Tester",
-        max_tokens=6144,
-    )
-
-    baseline_files = parse_multi_files(baseline_out)
-    baseline_files = {
-        k: v for k, v in baseline_files.items()
-        if k.startswith("tests/") and k.endswith(".py") and not k.endswith("__init__.py")
-    }
-
+    baseline_files = generate_baseline_files(state, trace)
     if not baseline_files:
         print("⚠️ 基线测试生成失败：LLM 未输出有效 tests/ 文件")
         return False
-
     print(f"📝 生成 {len(baseline_files)} 个基线测试文件：{list(baseline_files.keys())}")
 
-    # 3. 备份（用于失败回滚）
     old_files = dict(state.files)
     old_changed = set(state.changed_files)
 
-    # 4. 暂存到 state
     _stitch_and_apply(state, baseline_files)
     state.changed_files.update(baseline_files.keys())
 
-    # 5. 沙箱验证
     with Span("Baseline_Test_Verify") as s:
         success, err, _ = call_mcp_sandbox(
             baseline_files,
@@ -111,46 +76,7 @@ def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
 
 # ================= ANALYZING phase =================
 def handle_analyzing(state: AgentState, trace: Trace):
-    print("\n[Phase 0] Analyzing existing codebase...")
-
-    repo_map = RepoMapper(state.files, repo_index=state.repo_index)
-
-    inventory_lines = []
-    for mod_name, symbols in repo_map.module_symbols.items():
-        if not symbols:
-            continue
-        file_path = mod_name.replace(".", "/") + ".py"
-        inventory_lines.append(f"- {file_path}: {', '.join(symbols.keys())}")
-    inventory_str = "\n".join(inventory_lines)
-
-    analyzer_out = call_llm(
-        prompts.ANALYZER_PROMPT,
-        f"【增量需求】\n{state.requirement}\n\n【现有项目符号清单】\n{inventory_str}",
-        trace,
-        "Analyzer",
-        max_tokens=6144,
-    )
-
-    json_str = None
-    m = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', analyzer_out)
-    if m:
-        json_str = m.group(1)
-    else:
-        m2 = re.search(r'\{[\s\S]*\}', analyzer_out)
-        if m2:
-            json_str = m2.group(0)
-
-    analysis = {"target_files": [], "context_files": [], "reasoning": ""}
-    if json_str:
-        try:
-            analysis = json.loads(json_str)
-        except json.JSONDecodeError:
-            print("Analyzer 输出 JSON 解析失败，降级为全量上下文")
-            analysis = {
-                "target_files": list(state.files.keys()),
-                "context_files": [],
-                "reasoning": "JSON 解析失败降级",
-            }
+    analysis = analyze(state, trace)
 
     raw_targets = analysis.get("target_files", []) or []
     raw_contexts = analysis.get("context_files", []) or []
@@ -242,106 +168,13 @@ def handle_planning(state: AgentState, trace: Trace):
         _handle_planning_greenfield(state, trace)
 
 
-def _diagnose_coder_output(text: str, out_tokens: int, max_tokens: int) -> tuple[str, str]:
-    """返回 (kind, detail)。
-    kind ∈ {"ok", "truncated", "format_broken", "tail_outside_block"}
-    """
-    if out_tokens >= max_tokens - 10:
-        return "truncated", f"out={out_tokens}/{max_tokens} 打满上限"
-
-    n_fences = text.count("```")
-    # 🌟 新增：输出含 ### FILE: 但完全没有 ``` 围栏 → 判 format_broken
-    # 目的：让 Coder_Init / Tester_Init 触发格式重试，避免污染 path
-    if n_fences == 0 and "### FILE:" in text:
-        return "format_broken", "输出包含 ### FILE: 但无任何 markdown ``` 围栏"
-
-    if n_fences % 2 == 1:
-        return "format_broken", f"``` 计数为奇数({n_fences})，markdown 未闭合"
-
-    tail = (text or "").rstrip()
-    if tail and not tail.endswith("```"):
-        if not tail.endswith("---END_REQUIREMENTS---"):
-            return "tail_outside_block", f"末尾不在代码块内: {tail[-60:]!r}"
-
-    return "ok", ""
-
-
 def _handle_planning_greenfield(state: AgentState, trace: Trace):
-    state.plan = call_llm(
-        prompts.PLANNER_PROMPT, state.requirement, trace, "Planner",
-        max_tokens=8192,
-    )
+    state.plan = plan_greenfield(state, trace)
 
-    coder_out = call_llm(
-        prompts.CODER_PROMPT,
-        f"规划如下：\n{state.plan}",
-        trace,
-        "Coder_Init",
-        max_tokens=8192,
-    )
-
-    # 🌟 B-1: 严格解析 Coder_Init 输出的 REQUIREMENTS 块
-    _parsed_reqs = _parse_requirements_from_output(coder_out)
-    if _parsed_reqs:
-        state.requirements = _parsed_reqs
-        print(f"📦 Coder_Init 依赖: {state.requirements}")
-
-    # 从 trace 读 Coder_Init 的 out_tokens
-    _last_span = trace.spans[-1] if trace.spans else None
-    _out_tokens = 0
-    if _last_span and "tokens" in (_last_span.attributes or {}):
-        try:
-            _tok = _last_span.attributes["tokens"]
-            _m = re.search(r'out:(\d+)', _tok)
-            if _m:
-                _out_tokens = int(_m.group(1))
-        except Exception:
-            pass
-
-    kind, detail = _diagnose_coder_output(coder_out, _out_tokens, 8192)
-
-    if kind == "truncated":
-        print(f"⚠️ Coder_Init 真截断（{detail}），精简重试")
-        retry_suffix = (
-            "\n\n【紧急约束 - 精简版输出】\n"
-            "1. 只输出 1 个 src/ 主文件\n"
-            "2. 不输出 tests/\n"
-            "3. 每个 ### FILE 块严格闭合三个反引号\n"
-        )
-    elif kind == "format_broken":
-        print(f"⚠️ Coder_Init markdown 未闭合（{detail}），格式重试")
-        retry_suffix = (
-            "\n\n【格式要求】\n"
-            "你的上一次输出中 markdown 代码块未闭合。请重新输出，"
-            "确保每个 ### FILE: 块以三个反引号开始、以三个反引号结束。\n"
-            "格式示例：\n"
-            "### FILE: src/xxx.py\n"
-            "```python\n"
-            "...代码...\n"
-            "```\n"
-        )
-    elif kind == "tail_outside_block":
-        print(f"⚠️ Coder_Init 尾部疑似不完整（{detail}），保留当前输出继续")
-        retry_suffix = None
-    else:
-        retry_suffix = None
-
-    state.files = parse_multi_files(coder_out)
-
-    # parse 为空才重试；否则保留本次输出
-    if not state.files and retry_suffix:
-        retry_out = call_llm(
-            prompts.CODER_PROMPT,
-            f"规划如下：\n{state.plan}" + retry_suffix,
-            trace, "Coder_Init_Retry", max_tokens=8192,
-        )
-        state.files = parse_multi_files(retry_out)
-
-        # 🌟 B-1: retry_out 也解析 REQUIREMENTS（合并去重）
-        _retry_reqs = _parse_requirements_from_output(retry_out)
-        if _retry_reqs:
-            state.requirements = sorted(set(state.requirements) | set(_retry_reqs))
-            print(f"📦 Coder_Init_Retry 依赖: {state.requirements}")
+    coder_files, reqs, _kind = code_greenfield(state, trace)
+    if reqs is not None:
+        state.requirements = reqs
+    state.files = coder_files
 
     if not state.files:
         state.error_log = (
@@ -351,149 +184,24 @@ def _handle_planning_greenfield(state: AgentState, trace: Trace):
         state.phase = "FAILED"
         return
 
-    tester_out = call_llm(
-        prompts.TESTER_PROMPT,
-        f"主逻辑代码：\n{state.files}\n依赖库：{state.requirements}",
-        trace,
-        "Tester_Init",
-        max_tokens=8192,
-    )
-    test_files = parse_multi_files(tester_out)
-
-    # 🌟 同步修复: Tester 改用 _diagnose_coder_output（替代已废弃的 _looks_truncated）
-    # 从 trace 读 Tester_Init 的 out_tokens
-    _last_span_t = trace.spans[-1] if trace.spans else None
-    _out_tokens_tester = 0
-    if _last_span_t and "tokens" in (_last_span_t.attributes or {}):
-        try:
-            _tok_t = _last_span_t.attributes["tokens"]
-            _m_t = re.search(r'out:(\d+)', _tok_t)
-            if _m_t:
-                _out_tokens_tester = int(_m_t.group(1))
-        except Exception:
-            pass
-
-    _t_kind, _t_detail = _diagnose_coder_output(
-        tester_out, _out_tokens_tester, 8192
-    )
-
-    # 只在明确需要重试的类型上重试（truncated / format_broken）
-    if not test_files and _t_kind in ("truncated", "format_broken"):
-        print(f"⚠️ Tester_Init 输出异常（{_t_kind}: {_t_detail}），尝试精简重试（只补关键测试）")
-        retry_tester = call_llm(
-            prompts.TESTER_PROMPT,
-            f"主逻辑代码：\n{state.files}\n依赖库：{state.requirements}\n\n"
-            f"【紧急约束 - 精简版测试】\n"
-            f"1. 只输出 1 个 tests/test_core.py 文件\n"
-            f"2. 测试用例总数 ≤ 6 个（覆盖核心行为即可）\n"
-            f"3. 每个文件严格用 `### FILE: tests/test_core.py` 开头\n"
-            f"4. 输出完整闭合的代码块",
-            trace,
-            "Tester_Init_Retry",
-            max_tokens=8192,
-        )
-        test_files = parse_multi_files(retry_tester)
-
+    test_files = test_greenfield(state, trace)
     state.files.update(test_files)
     state.phase = "EVALUATING"
 
 
 def _handle_planning_existing(state: AgentState, trace: Trace):
-    planner_input = (
-        f"【增量需求】\n{state.requirement}\n\n"
-        f"【目标文件清单】\n{state.target_files}\n\n"
-        f"【相关上下文代码】\n{_build_planner_context(state)}"
-    )
-    state.plan = call_llm(
-        prompts.PLANNER_PROMPT_EXISTING,
-        planner_input,
-        trace,
-        "Planner_Existing",
-    )
+    state.plan = plan_existing(state, trace)
     print(f"规划完成（长度 {len(state.plan)} 字符）")
 
-    coder_input = (
-        f"【增量规划】\n{state.plan}\n\n"
-        f"【当前 target 文件完整代码 + 上下文骨架】\n{_build_planner_context(state)}\n\n"
-        f"【要求】\n"
-        f"- 只输出需要修改的 target_files（完整文件内容，不要 diff）\n"
-        f"- 严禁修改 contracts.py\n"
-        f"- 若确实需要新增辅助文件，可以在 src/ 下自由创建（会作为新文件加入）\n"
-    )
-
-    # 🌟 修复 B: Coder_Existing max_tokens 6144 → 8192 + 截断检测重试
-    coder_out = call_llm(
-        prompts.CODER_PROMPT_EXISTING,
-        coder_input,
-        trace,
-        "Coder_Existing",
-        max_tokens=8192,
-    )
-
-    # 从 trace 拿 out_tokens（最近一个 Span 是 Coder_Existing）
-    _last_span = trace.spans[-1] if trace.spans else None
-    _out_tokens = 0
-    if _last_span and "tokens" in (_last_span.attributes or {}):
-        try:
-            _tok = _last_span.attributes["tokens"]
-            _m = re.search(r'out:(\d+)', _tok)
-            if _m:
-                _out_tokens = int(_m.group(1))
-        except Exception:
-            pass
-
-    _kind, _detail = _diagnose_coder_output(coder_out, _out_tokens, 8192)
-
-    # 首次解析 REQUIREMENTS（严格解析）
-    _new_reqs = _parse_requirements_from_output(coder_out)
-    if _new_reqs:
-        state.requirements = sorted(set(state.requirements) | set(_new_reqs))
-        print(f"📦 Coder_Existing 更新依赖: {state.requirements}")
-
-    coder_files = parse_multi_files(coder_out)
-
-    # 🌟 修复 B: parse 空 + 截断/格式错 → 精简重试（一次）
-    if not coder_files and _kind in ("truncated", "format_broken"):
-        print(f"⚠️ Coder_Existing 输出异常（{_kind}: {_detail}），精简重试")
-        if _kind == "truncated":
-            _retry_suffix = (
-                "\n\n【紧急约束 - 精简版输出】\n"
-                "1. 只输出【需要修改的 target 文件】，输出完整文件内容（不要 diff）\n"
-                "2. 不要重复输出未修改的文件\n"
-                "3. 不要写长注释/docstring，注释量 ≤ 代码量 15%\n"
-                "4. 每个 ### FILE 块严格闭合三个反引号\n"
-            )
-        else:  # format_broken
-            _retry_suffix = (
-                "\n\n【格式要求】\n"
-                "你的上一次输出中 markdown 代码块未闭合。请重新输出，"
-                "确保每个 ### FILE: 块以三个反引号开始、以三个反引号结束。\n"
-                "格式示例：\n"
-                "### FILE: src/xxx.py\n"
-                "```python\n"
-                "...代码...\n"
-                "```\n"
-            )
-        retry_out = call_llm(
-            prompts.CODER_PROMPT_EXISTING,
-            coder_input + _retry_suffix,
-            trace,
-            "Coder_Existing_Retry",
-            max_tokens=8192,
-        )
-        coder_files = parse_multi_files(retry_out)
-
-        # retry_out 也解析 REQUIREMENTS
-        _retry_reqs = _parse_requirements_from_output(retry_out)
-        if _retry_reqs:
-            state.requirements = sorted(set(state.requirements) | set(_retry_reqs))
-            print(f"📦 Coder_Existing_Retry 更新依赖: {state.requirements}")
+    coder_files, reqs, kind = code_existing(state, trace)
+    if reqs is not None:
+        state.requirements = reqs
 
     if not coder_files:
         print("Coder 未输出任何文件，失败")
         state.error_log = (
             "Coder 未输出任何文件（两次尝试均失败：Coder_Existing + Coder_Existing_Retry）"
-            if _kind in ("truncated", "format_broken")
+            if kind in ("truncated", "format_broken")
             else "Coder 未输出任何文件（parse_multi_files 返回空）"
         )
         state.phase = "FAILED"
@@ -523,17 +231,7 @@ def _handle_planning_existing(state: AgentState, trace: Trace):
     state.changed_files.update(filtered.keys())
     print(f"已缝合 {len(filtered)} 个主代码文件")
 
-    tester_input = (
-        f"【增量规划】\n{state.plan}\n\n"
-        f"【已修改的主代码】\n{_files_to_str(filtered)}\n\n"
-        f"【现有测试文件清单】\n{_list_test_files(state.files)}\n\n"
-        f"【要求】\n"
-        f"- 为新增功能补充测试，不要重复已有测试\n"
-        f"- 不要改动已存在且通过的老测试（除非规划里说明了 breaking change）\n"
-    )
-    tester_out = call_llm(prompts.TESTER_PROMPT_EXISTING, tester_input, trace, "Tester_Existing")
-    test_files = parse_multi_files(tester_out)
-
+    test_files = test_existing(state, trace, filtered)
     if test_files:
         valid_tests = {k: v for k, v in test_files.items() if k.startswith("tests/")}
         _stitch_and_apply(state, valid_tests)
@@ -676,63 +374,10 @@ def handle_evaluating(state: AgentState, trace: Trace):
 def handle_reviewing(state: AgentState, trace: Trace):
     print("✅ 测试通过！正在唤醒 Reviewer Agent 进行深度代码审查...")
 
-    if state.mode == "existing" and state.original_files:
-        # ── 存量模式 + 有 base 快照：走 diff 模式 ──────────────
-        diff_str, truncated = _build_review_diff(state)
-        if truncated:
-            print(f"⚠️ diff 超过长度限制被截断: {truncated}")
-        print(f"📏 Reviewer 输入 diff 长度: {len(diff_str)} 字符")
-
-        # 变更文件完整代码（参考上下文）
-        review_files = {
-            k: state.files[k]
-            for k in state.changed_files
-            if k in state.files
-        }
-        full_code_str = _files_to_str(review_files)
-
-        reviewer_input = (
-            f"【增量需求】\n{state.requirement}\n\n"
-            f"【本次变更 diff（重点审查）】\n{diff_str}\n\n"
-            f"【变更文件完整代码（仅供参考上下文）】\n{full_code_str}\n\n"
-            f"【审查指令】只审查 diff 中的新增(+)行；"
-            f"不要对未出现在 diff 中的老代码提意见。"
-        )
-        reviewer_out = call_llm(
-            prompts.REVIEWER_PROMPT_EXISTING,
-            reviewer_input,
-            trace,
-            f"Reviewer_Existing_Try{state.attempt}",
-            max_tokens=8192,
-        )
-
-    elif state.mode == "existing":
-        # ── 存量模式但 original_files 为空（旧版本 Redis 恢复）→ 降级 ──
-        print("⚠️ original_files 为空（可能是旧版本 Redis 状态），降级为完整代码审查")
-        review_files = {
-            k: state.files[k]
-            for k in state.changed_files
-            if k in state.files
-        }
-        full_code_str = _files_to_str(review_files)
-        reviewer_out = call_llm(
-            prompts.REVIEWER_PROMPT,
-            f"原始需求：\n{state.requirement}\n\n当前代码：\n{full_code_str}",
-            trace,
-            f"Reviewer_Try{state.attempt}",
-            max_tokens=6144,
-        )
-
+    if state.mode == "existing":
+        reviewer_out = review_existing(state, trace)
     else:
-        # ── 绿地模式：保持原样 ─────────────────────
-        full_code_str = _files_to_str(state.files)
-        reviewer_out = call_llm(
-            prompts.REVIEWER_PROMPT,
-            f"原始需求：\n{state.requirement}\n\n当前代码：\n{full_code_str}",
-            trace,
-            f"Reviewer_Try{state.attempt}",
-            max_tokens=6144,
-        )
+        reviewer_out = review_greenfield(state, trace)
 
     # 后续 FAIL/PASS 判定逻辑保持原样
     if "---REVIEW_FAIL---" in reviewer_out:
@@ -917,11 +562,7 @@ def handle_fixing(state: AgentState, trace: Trace):
             f"5. 【严禁改名】：不要给已有函数/类加前导下划线。"
             f"6. 【严禁凭空新增】：error_log 未提到的符号不能瞎加。"
         )
-        fixed_code_out = call_llm(
-            prompts.FIXER_CODER_PROMPT, fix_code_prompt, trace,
-            f"Fixer_Code_Try{state.attempt}",
-            max_tokens=8192,
-        )
+        fixed_code_out = fix_code(state, trace, compressed_error, file_tree_str, sliced_files_str)
 
         # 🌟 Step 6b: last_fixer_output_hash 熔断（只在真正调了 Fixer_Code 时检查）
         _fixer_hash = hashlib.md5(fixed_code_out.encode('utf-8')).hexdigest()
@@ -1013,11 +654,7 @@ def handle_fixing(state: AgentState, trace: Trace):
         f"当前需要修复的相关代码（已按拓扑顺序严格排序）：\n{sliced_files_str}\n"
         f"【Infra 修复死命令】请仔细核对已修正的底层契约和实现，同步修改测试用例。"
     )
-    fixed_test_out = call_llm(
-        prompts.FIXER_TESTER_PROMPT, fix_test_prompt, trace,
-        f"Fixer_Test_Try{state.attempt}",
-        max_tokens=8192,
-    )
+    fixed_test_out = fix_test(state, trace, compressed_error, file_tree_str, sliced_files_str)
     fixed_test_files = parse_multi_files(fixed_test_out)
 
     if fixed_test_files:
