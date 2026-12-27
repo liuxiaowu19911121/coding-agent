@@ -658,3 +658,115 @@ def _rollback_base_from_snapshot(project_id: str, task_id: str, host_root: str |
             restored += 1
 
     return True, f"回滚完成：删除新增 {removed} 个，还原 {restored} 个"
+
+
+# ================= 🌟 stage2: 父级快照 + 完整恢复 =================
+
+def _snapshot_base(
+    project_id: str,
+    snapshot_task_id: str,
+    host_root: str | None = None,
+) -> tuple[bool, str]:
+    """把当前 base 全量备份到 .snapshots/<snapshot_task_id>/，不修改 base。
+
+    与 _commit_state_to_base 的备份语义不同：这里备份的是"未改动的当前 base"，
+    manifest 标记 snapshot_only=True 并列出全量文件（用于回滚时删除子任务新增文件）。
+    """
+    import shutil as _shutil
+
+    root = host_root if host_root is not None else HOST_WORKSPACES_ROOT
+    base_dir = os.path.join(root, project_id, "base")
+    if not os.path.isdir(base_dir):
+        return False, f"base 目录不存在: {base_dir}"
+
+    try:
+        current_base_files = load_base_files(project_id, host_root=root)
+    except Exception as e:
+        return False, f"读取当前 base 失败: {e}"
+
+    snapshot_dir = os.path.join(root, project_id, ".snapshots", snapshot_task_id)
+    try:
+        if os.path.isdir(snapshot_dir):
+            _shutil.rmtree(snapshot_dir)
+        os.makedirs(snapshot_dir, exist_ok=True)
+        for f, content in current_base_files.items():
+            sp = os.path.join(snapshot_dir, f)
+            os.makedirs(os.path.dirname(sp), exist_ok=True)
+            with open(sp, "w", encoding="utf-8") as fh:
+                fh.write(content)
+
+        manifest = {
+            "task_id": snapshot_task_id,
+            "snapshot_only": True,
+            "files": sorted(current_base_files.keys()),
+        }
+        with open(os.path.join(snapshot_dir, "_manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return False, f"打快照失败: {e}"
+
+    return True, f"已快照 {len(current_base_files)} 个文件到 .snapshots/{snapshot_task_id}"
+
+
+def _restore_base_from_full_snapshot(
+    project_id: str,
+    snapshot_task_id: str,
+    host_root: str | None = None,
+) -> tuple[bool, str]:
+    """用 .snapshots/<snapshot_task_id>/ 中的完整 base 快照覆盖当前 base。
+
+    语义：删除 base 中所有不在快照里的 .py 文件，还原快照里的所有文件。
+    用于父任务回滚所有已成功子任务累积的修改。
+    """
+    root = host_root if host_root is not None else HOST_WORKSPACES_ROOT
+    snapshot_dir = os.path.join(root, project_id, ".snapshots", snapshot_task_id)
+    base_dir = os.path.join(root, project_id, "base")
+
+    if not os.path.isdir(snapshot_dir):
+        return False, f"快照目录不存在: {snapshot_dir}"
+
+    skip_dirs = {".pytest_cache", ".mypy_cache", "__pycache__", ".ruff_cache", ".git"}
+
+    # 收集快照文件列表
+    snapshot_files: set[str] = set()
+    for root_walk, dirs, files in os.walk(snapshot_dir):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for f in files:
+            if f == "_manifest.json" and root_walk == snapshot_dir:
+                continue
+            full = os.path.join(root_walk, f)
+            rel = os.path.relpath(full, snapshot_dir).replace("\\", "/")
+            if rel.endswith(".py"):
+                snapshot_files.add(rel)
+
+    # 删除 base 中所有 .py 但不在快照里的文件
+    deleted = 0
+    if os.path.isdir(base_dir):
+        for root_walk, dirs, files in os.walk(base_dir):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            for f in files:
+                if not f.endswith(".py"):
+                    continue
+                full = os.path.join(root_walk, f)
+                rel = os.path.relpath(full, base_dir).replace("\\", "/")
+                if rel not in snapshot_files:
+                    try:
+                        os.remove(full)
+                        deleted += 1
+                    except OSError:
+                        pass
+
+    # 还原快照所有文件
+    restored = 0
+    for rel in snapshot_files:
+        src = os.path.join(snapshot_dir, rel)
+        dst = os.path.join(base_dir, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            with open(src, "rb") as sf, open(dst, "wb") as df:
+                df.write(sf.read())
+            restored += 1
+        except OSError:
+            pass
+
+    return True, f"回滚完成：删除多余 {deleted} 个，还原 {restored} 个"

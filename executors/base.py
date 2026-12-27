@@ -41,6 +41,7 @@ class TaskContext:
     persist: bool = False
     budget: Budget = field(default_factory=Budget)
     tenant_id: str | None = None       # 9c-1 租户预算熔断预留
+    enable_decomposer: bool = False    # 🌟 stage2: 子任务 DAG 模式开关（默认关闭）
 
 
 @dataclass

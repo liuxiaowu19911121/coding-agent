@@ -42,6 +42,13 @@ class AgentState:
         self.version: int = 0
         # 🌟 9c-2b: 轻量仓库索引（存量模式构建，随 checkpoint 持久化）
         self.repo_index = None
+        # 🌟 stage2: 子任务 DAG 模式
+        self.subtask_mode: bool = False
+        self.subtask_dag: dict | None = None
+        self.subtask_results: dict[str, str] = {}
+        self.subtask_task_ids: dict[str, str] = {}
+        self.parent_acceptance: str = ""
+        self.decomposition_fallback_reason: str = ""
 
     def to_dict(self):
         d = {
@@ -71,6 +78,13 @@ class AgentState:
             "repo_index": (
                 self.repo_index.to_dict() if self.repo_index is not None else None
             ),
+            # 🌟 stage2
+            "subtask_mode": self.subtask_mode,
+            "subtask_dag": self.subtask_dag,
+            "subtask_results": dict(self.subtask_results),
+            "subtask_task_ids": dict(self.subtask_task_ids),
+            "parent_acceptance": self.parent_acceptance,
+            "decomposition_fallback_reason": self.decomposition_fallback_reason,
         }
         # 🌟 9c-2a: files 序列化分支（LazyFileStore → persist_dict；dict → 原样）
         if isinstance(self.files, LazyFileStore):
@@ -138,4 +152,11 @@ class AgentState:
         state.version = int(data.get("version", 0))
         ri = data.get("repo_index")
         state.repo_index = RepoIndex.from_dict(ri) if ri else None
+        # 🌟 stage2
+        state.subtask_mode = bool(data.get("subtask_mode", False))
+        state.subtask_dag = data.get("subtask_dag")
+        state.subtask_results = dict(data.get("subtask_results") or {})
+        state.subtask_task_ids = dict(data.get("subtask_task_ids") or {})
+        state.parent_acceptance = data.get("parent_acceptance", "")
+        state.decomposition_fallback_reason = data.get("decomposition_fallback_reason", "")
         return state
