@@ -33,6 +33,12 @@ from tasks import (
     load_base_files,
 )
 
+from runtime.handlers import (
+    handle_aggregating,
+    handle_decomposing,
+    handle_executing_subtasks,
+)
+
 
 class NativePipelineExecutor:
     name = "native_pipeline"
@@ -66,6 +72,28 @@ class NativePipelineExecutor:
                 state.repo_index = RepoIndex.build_from_files(state.files)
             if state is not None and state.phase in ["SUCCESS", "FAILED"]:
                 return self._finalize(state, trace, t0, redis_key, pipeline_error=pipeline_error)
+                        # 🌟 stage2: 恢复时若在 subtask 执行中途，v1 不支持 → 回滚 base + FAILED
+            if state is not None and state.phase in ("EXECUTING_SUBTASKS", "AGGREGATING"):
+                orig_phase = state.phase
+                print(f"⚠️ 恢复时 phase={orig_phase}，subtask DAG 中断恢复暂不支持，回滚 base 并标记 FAILED")
+                try:
+                    if state.workspace_dir and "/" in state.workspace_dir:
+                        project_id, parent_tid = state.workspace_dir.split("/", 1)
+                        from tools import repo_tools as _repo_tools
+                        ok_rb, msg_rb = _repo_tools._restore_base_from_full_snapshot(
+                            project_id, parent_tid, host_root=HOST_WORKSPACES_ROOT
+                        )
+                        print(f"↻ rollback base: ok={ok_rb}, msg={msg_rb}")
+                except Exception as e:
+                    print(f"⚠️ rollback base 失败: {e}")
+                state.phase = "FAILED"
+                state.error_log = (
+                    f"subtask DAG interrupted at phase={orig_phase}; resume not supported in v1"
+                )
+                return self._finalize(
+                    state, trace, t0, redis_key,
+                    budget_exceeded=False, pipeline_error=None,
+                )
             if state is None:
                 cached_state = None
 
@@ -130,6 +158,10 @@ class NativePipelineExecutor:
                                       error_type="ENV_ERROR",
                                       duration_ms=int((time.time() - t0) * 1000))
 
+                if ctx.enable_decomposer and ctx.mode == "existing":
+                    state.phase = "DECOMPOSING"
+                    print("🧭 启用 subtask DAG 模式：初始 phase=DECOMPOSING")
+
         # ---------------------------------------------------- 状态机循环
         budget_exceeded = False
         while state.phase not in ["SUCCESS", "FAILED"]:
@@ -165,6 +197,12 @@ class NativePipelineExecutor:
                     handle_analyzing(state, trace)
                 elif state.phase == "PLANNING":
                     handle_planning(state, trace)
+                elif state.phase == "DECOMPOSING":
+                    handle_decomposing(state, trace)
+                elif state.phase == "EXECUTING_SUBTASKS":
+                    handle_executing_subtasks(state, trace, executor=self)
+                elif state.phase == "AGGREGATING":
+                    handle_aggregating(state, trace)
                 elif state.phase == "EVALUATING":
                     handle_evaluating(state, trace)
                 elif state.phase == "REVIEWING":
@@ -210,6 +248,37 @@ class NativePipelineExecutor:
 
         if state.phase == "SUCCESS":
             self.redis.delete(redis_key)
+            # 🌟 stage2: DAG 模式特判（子任务已逐个 persist 到 base，父任务不再 commit）
+            if state.subtask_mode:
+                if state.mode == "existing" and state.workspace_dir and state.persist:
+                    session_dir = os.path.join(HOST_WORKSPACES_ROOT, state.workspace_dir)
+                    try:
+                        shutil.rmtree(session_dir, ignore_errors=True)
+                    except Exception as e:
+                        print(f"⚠️ session 清理失败: {e}")
+                trace.print_report()
+                meta = {
+                    "subtask_mode": True,
+                    "subtask_results": dict(state.subtask_results),
+                    "subtask_task_ids": dict(state.subtask_task_ids),
+                }
+                _export_trace(trace, state, "SUCCESS", task_id, extra={
+                    "committed": True,
+                    "commit_error": "",
+                    "patch_length": 0,
+                    "subtask_mode": True,
+                    "subtask_results": dict(state.subtask_results),
+                })
+                return ExecResult(
+                    status="SUCCESS",
+                    files={},
+                    patch="",
+                    committed=True,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    duration_ms=duration_ms,
+                    metadata=meta,
+                )
             patch_str = _build_final_patch(state)
 
             committed = False
@@ -274,6 +343,8 @@ class NativePipelineExecutor:
                 "status": "FAILED",
                 "error": err_msg,
                 "error_type": error_type,
+                "subtask_mode": state.subtask_mode,
+                "subtask_results": dict(state.subtask_results),
             })
             # 🌟 9c-1: 熔断不清理 session、不提交 persist，checkpoint 保留供排查
             return ExecResult(

@@ -38,6 +38,9 @@ from agents.reviewer import review_greenfield, review_existing
 from agents.fixer import fix_code, fix_test
 from agents.baseline_tester import generate_baseline_files
 
+from agents.decomposer import decompose
+from runtime.subtask_runner import run_dag
+
 
 def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
     print("🔧 尝试为无测试 base 生成基线测试...")
@@ -134,27 +137,7 @@ def handle_analyzing(state: AgentState, trace: Trace):
     else:
         print("📋 base 已有测试，跳过基线测试生成")
 
-    # 🌟 Baseline 采集：在 session 上（= base 副本）跑一次 Mypy + Pytest
-    print("📊 采集 baseline（在未改动的 base 上跑 Mypy + Pytest）...")
-    with Span("Baseline_Eval") as s_base:
-        b_success, b_error, _ = call_mcp_sandbox(
-            {},  # 空变更 → session 是 base 副本，Mypy/Pytest 结果即 base 基线
-            state.requirements,
-            workspace_dir=state.workspace_dir,
-        )
-        if b_success:
-            s_base.set_attribute("baseline_status", "clean")
-            print("📊 baseline 干净（base 无既有 Mypy/Pytest 错误）")
-        else:
-            sigs = _extract_error_signatures(b_error or "")
-            state.baseline_signatures = {_sig_to_str(sig) for sig in sigs}
-            s_base.set_attribute("baseline_status", f"dirty:{len(sigs)}")
-            print(f"📊 baseline 检测到 {len(sigs)} 个既有错误（后续 EVALUATING 会自动过滤）")
-            for sig_str in list(state.baseline_signatures)[:5]:
-                print(f"    - {sig_str}")
-            if len(state.baseline_signatures) > 5:
-                print(f"    ... 还有 {len(state.baseline_signatures) - 5} 个")
-    trace.add_span(s_base)
+    _collect_baseline(state, trace)
 
     state.phase = "PLANNING"
 
@@ -239,6 +222,111 @@ def _handle_planning_existing(state: AgentState, trace: Trace):
         print(f"已缝合 {len(valid_tests)} 个测试文件")
 
     state.phase = "EVALUATING"
+
+
+# ================= SUBTASK DAG handlers（stage2） =================
+def handle_decomposing(state, trace):
+    print("\n[Phase 2-sub] Decomposing requirement into subtask DAG...")
+    dag_dict, reason = decompose(state, trace)
+    if dag_dict is None:
+        print(f"ℹ️ Decomposer 未拆分（{reason}），fallback 单流程 ANALYZING")
+        state.decomposition_fallback_reason = reason
+        state.subtask_mode = False
+        state.phase = "ANALYZING"
+        return
+
+    state.subtask_dag = dag_dict
+    state.parent_acceptance = dag_dict.get("parent_acceptance", "")
+    state.subtask_mode = True
+
+    # 走 DAG 才需要父级 baseline（fallback 时 handle_analyzing 会自己采）
+    _collect_baseline(state, trace)
+
+    n = len(dag_dict.get("subtasks") or [])
+    print(f"🧭 Decomposer 生成 {n} 个子任务，进入 EXECUTING_SUBTASKS")
+    state.phase = "EXECUTING_SUBTASKS"
+
+
+def handle_executing_subtasks(state, trace, executor):
+    print("\n[Phase 4] Executing subtask DAG (serial)...")
+    if not state.subtask_dag:
+        state.error_log = "subtask_dag 为空"
+        state.phase = "FAILED"
+        return
+
+    parent_budget = {}
+    tracker = getattr(trace, "budget_tracker", None)
+    if tracker and getattr(tracker, "budget", None):
+        b = tracker.budget
+        parent_budget = {
+            "max_input_tokens": int(getattr(b, "max_input_tokens", 0) or 0),
+            "max_output_tokens": int(getattr(b, "max_output_tokens", 0) or 0),
+            "max_duration_ms": int(getattr(b, "max_duration_ms", 0) or 0),
+            "max_sandbox_seconds": int(getattr(b, "max_sandbox_seconds", 0) or 0),
+        }
+
+    total = len(state.subtask_dag.get("subtasks") or [])
+    with Span("Subtask_DAG_Execute") as s:
+        ok, err = run_dag(state, state.subtask_dag, executor, trace, parent_budget)
+        s.set_attribute("success", ok)
+        s.set_attribute("subtasks_total", total)
+        succeeded = sum(1 for v in state.subtask_results.values() if v == "SUCCESS")
+        s.set_attribute("subtasks_succeeded", succeeded)
+    trace.add_span(s)
+
+    if not ok:
+        state.error_log = err
+        state.phase = "FAILED"
+        return
+
+    state.phase = "AGGREGATING"
+
+
+def handle_aggregating(state, trace):
+    print("\n[Phase 5] Aggregating subtask results & final verification...")
+    _tracker = getattr(trace, "budget_tracker", None)
+    _sb_timeout = (
+        _tracker.budget.max_sandbox_seconds
+        if _tracker and _tracker.budget.max_sandbox_seconds
+        else None
+    )
+
+    with Span("Parent_Aggregate_Verify") as s:
+        success, err, _ = call_mcp_sandbox(
+            {},
+            state.requirements,
+            workspace_dir=state.workspace_dir,
+            sandbox_timeout=_sb_timeout,
+        )
+        s.set_attribute("success", success)
+    trace.add_span(s)
+
+    if success:
+        print("✅ 父任务整体验收通过")
+        state.is_success = True
+        state.phase = "SUCCESS"
+        return
+
+    # baseline 过滤：若失败全为 base 既有错误 → 视为通过
+    if state.baseline_signatures and err:
+        current_sigs = _extract_error_signatures(err)
+        if current_sigs:
+            new_sigs = {
+                sig for sig in current_sigs
+                if _sig_to_str(sig) not in state.baseline_signatures
+            }
+            if not new_sigs:
+                print(
+                    f"✅ 所有错误均为 baseline 既有（共 {len(current_sigs)} 个），"
+                    f"无新增失败，视为通过"
+                )
+                state.is_success = True
+                state.phase = "SUCCESS"
+                return
+
+    print(f"❌ 父任务整体验收失败：\n{(err or '')[:500]}")
+    state.error_log = f"parent aggregation failed: {(err or '')[:2000]}"
+    state.phase = "FAILED"
 
 
 # ================= EVALUATING =================
@@ -670,3 +758,27 @@ def handle_fixing(state: AgentState, trace: Trace):
         state.phase = "FAILED"
     else:
         state.phase = "EVALUATING"
+
+
+def _collect_baseline(state, trace):
+    """采集 base 既有 Mypy/Pytest 错误签名（供 EVALUATING / AGGREGATING 过滤）。"""
+    print("📊 采集 baseline（在未改动的 base 上跑 Mypy + Pytest）...")
+    with Span("Baseline_Eval") as s_base:
+        b_success, b_error, _ = call_mcp_sandbox(
+            {},
+            state.requirements,
+            workspace_dir=state.workspace_dir,
+        )
+        if b_success:
+            s_base.set_attribute("baseline_status", "clean")
+            print("📊 baseline 干净（base 无既有 Mypy/Pytest 错误）")
+        else:
+            sigs = _extract_error_signatures(b_error or "")
+            state.baseline_signatures = {_sig_to_str(sig) for sig in sigs}
+            s_base.set_attribute("baseline_status", f"dirty:{len(sigs)}")
+            print(f"📊 baseline 检测到 {len(sigs)} 个既有错误（后续 EVALUATING 会自动过滤）")
+            for sig_str in list(state.baseline_signatures)[:5]:
+                print(f"    - {sig_str}")
+            if len(state.baseline_signatures) > 5:
+                print(f"    ... 还有 {len(state.baseline_signatures) - 5} 个")
+    trace.add_span(s_base)

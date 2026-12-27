@@ -159,6 +159,7 @@ def run_agent_task(
     persist: bool = False,
     executor_name: str | None = None,   # 🌟 Step 9a
     force_rerun: bool = False,          # 🌟 Step 9a
+    enable_decomposer: bool | None = None,   # 🌟 stage2
 ):
     """控制面任务入口（瘦身版）：
     - 幂等检查 → 项目锁 → 路由 Executor → 执行 → 结果落盘
@@ -175,6 +176,11 @@ def run_agent_task(
     from executors import select_executor
     from executors.base import Budget, TaskContext
 
+    if enable_decomposer is None:
+        enable_decomposer = os.getenv("ENABLE_DECOMPOSER", "").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
+
     ctx = TaskContext(
         task_id=task_id,
         requirement=requirement,
@@ -183,6 +189,7 @@ def run_agent_task(
         workspace_dir=f"{project_id}/{task_id}" if project_id else None,
         persist=persist,
         budget=Budget.from_env(),
+        enable_decomposer=bool(enable_decomposer),
     )
 
     idem_key = compute_idempotency_key(requirement, project_id, mode)
