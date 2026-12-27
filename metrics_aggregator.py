@@ -133,6 +133,13 @@ def aggregate_metrics(task_records: list[dict]) -> dict:
         lambda: {"in": 0, "out": 0}
     )
 
+    subtask_mode_tasks = 0
+    subtask_fallback_tasks = 0
+    subtasks_total_sum = 0
+    subtasks_succeeded_sum = 0
+    subtasks_failed_sum = 0
+    subtasks_skipped_sum = 0
+
     total_in = 0
     total_out = 0
     total_ms = 0
@@ -170,6 +177,15 @@ def aggregate_metrics(task_records: list[dict]) -> dict:
             hallucination_tasks += 1
         if rec.get("committed"):
             committed_count += 1
+
+        if rec.get("subtask_mode"):
+            subtask_mode_tasks += 1
+        if rec.get("decomposition_fallback_reason"):
+            subtask_fallback_tasks += 1
+        subtasks_total_sum += int(rec.get("subtasks_total") or 0)
+        subtasks_succeeded_sum += int(rec.get("subtasks_succeeded") or 0)
+        subtasks_failed_sum += int(rec.get("subtasks_failed") or 0)
+        subtasks_skipped_sum += int(rec.get("subtasks_skipped") or 0)
 
         pm = rec.get("per_model_tokens") or {}
         if isinstance(pm, dict):
@@ -223,6 +239,14 @@ def aggregate_metrics(task_records: list[dict]) -> dict:
         },
         "hallucination_tasks": hallucination_tasks,
         "committed_tasks": committed_count,
+        "subtask": {
+            "mode_tasks": subtask_mode_tasks,
+            "fallback_tasks": subtask_fallback_tasks,
+            "total": subtasks_total_sum,
+            "succeeded": subtasks_succeeded_sum,
+            "failed": subtasks_failed_sum,
+            "skipped": subtasks_skipped_sum,
+        },
     }
 
 
@@ -364,6 +388,36 @@ def to_prometheus_text(agg: dict, prefix: str = "agent") -> str:
         "counter",
         "Tasks that successfully persisted to base.",
     )
+
+    sub = agg.get("subtask") or {}
+    if sub:
+        add_header(
+            f"{prefix}_subtask_mode_tasks_total",
+            "counter",
+            "Tasks that ran in subtask DAG mode.",
+        )
+        lines.append(f"{prefix}_subtask_mode_tasks_total {sub.get('mode_tasks', 0)}")
+        add_header(
+            f"{prefix}_subtask_fallback_tasks_total",
+            "counter",
+            "Tasks where decomposer fell back to single pipeline.",
+        )
+        lines.append(f"{prefix}_subtask_fallback_tasks_total {sub.get('fallback_tasks', 0)}")
+        add_header(
+            f"{prefix}_subtasks_total",
+            "counter",
+            "Total subtasks declared by decomposer.",
+        )
+        lines.append(f"{prefix}_subtasks_total {sub.get('total', 0)}")
+        lines.append(
+            f'{prefix}_subtasks_total{{state="succeeded"}} {sub.get("succeeded", 0)}'
+        )
+        lines.append(
+            f'{prefix}_subtasks_total{{state="failed"}} {sub.get("failed", 0)}'
+        )
+        lines.append(
+            f'{prefix}_subtasks_total{{state="skipped"}} {sub.get("skipped", 0)}'
+        )
     lines.append(f"{prefix}_committed_tasks_total {agg['committed_tasks']}")
 
     return "\n".join(lines) + "\n"

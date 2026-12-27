@@ -177,6 +177,13 @@ def _trace_to_dict(
         # 🌟 9c-4-fix: 补全可观测字段（之前 run_iterative_suite 读不到导致误报 0）
         "same_error_count": state.same_error_count,
         "plan_length": len(state.plan or ""),
+        # 🌟 stage2: subtask 指标
+        "subtask_mode": bool(getattr(state, "subtask_mode", False)),
+        "subtask_dag": getattr(state, "subtask_dag", None),
+        "subtask_results": dict(getattr(state, "subtask_results", {}) or {}),
+        "subtask_task_ids": dict(getattr(state, "subtask_task_ids", {}) or {}),
+        "parent_acceptance": getattr(state, "parent_acceptance", "") or "",
+        "decomposition_fallback_reason": getattr(state, "decomposition_fallback_reason", "") or "",
         "spans": spans_out,
         "extra": extra or {},
     }
@@ -234,6 +241,22 @@ def _export_trace(
             "same_error_count": state.same_error_count,
             "baseline_tests_generated": state.baseline_tests_generated,
             "changed_files_count": len(state.changed_files),
+            # 🌟 stage2: subtask 摘要
+            "subtask_mode": bool(getattr(state, "subtask_mode", False)),
+            "subtasks_total": len((getattr(state, "subtask_dag", None) or {}).get("subtasks") or []),
+            "subtasks_succeeded": sum(
+                1 for v in (getattr(state, "subtask_results", {}) or {}).values()
+                if v == "SUCCESS"
+            ),
+            "subtasks_failed": sum(
+                1 for v in (getattr(state, "subtask_results", {}) or {}).values()
+                if v == "FAILED"
+            ),
+            "subtasks_skipped": sum(
+                1 for v in (getattr(state, "subtask_results", {}) or {}).values()
+                if v == "SKIPPED"
+            ),
+            "decomposition_fallback_reason": getattr(state, "decomposition_fallback_reason", "") or "",
         }
         metrics_path = os.path.join(dir_, "_metrics.jsonl")
         with open(metrics_path, "a", encoding="utf-8") as fh:

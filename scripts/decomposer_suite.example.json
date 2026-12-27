@@ -1,0 +1,32 @@
+[
+  {
+    "project_id": "project_logstats",
+    "enable_decomposer": true,
+    "rounds": [
+      {
+        "round": 1,
+        "requirement": "给 log-analyzer 增加「合并多源日志并聚合」能力：\n1. 在 src/parser.py 中新增函数 parse_multi_line(lines: list[str]) -> list[ParsedLog]，逐行调用现有 parse_line，过滤掉 None 结果。\n2. 在 src/aggregator.py 中新增函数 aggregate_multi(raw_lines: list[str]) -> AggregatedLogs，内部调用 parse_multi_line 得到 ParsedLog 列表，再调用 aggregate_logs 得到聚合结果。\n3. 在 tests/test_parser.py 中补充 parse_multi_line 的测试（包含空行与非法行）。\n4. 在 tests/test_aggregator.py 中补充 aggregate_multi 的测试。\n约束：不要修改 src/contracts.py；不要修改已有的 parse_line / aggregate_logs 的签名和行为。"
+      }
+    ]
+  },
+  {
+    "project_id": "project_ordersvc",
+    "enable_decomposer": true,
+    "rounds": [
+      {
+        "round": 1,
+        "requirement": "给 ordersvc 增加「订单预览」能力（不实际扣库存）：\n1. 在 src/repository.py 的 StockRepo 类中新增方法 preview_stock_changes(self, items: list[OrderItem]) -> dict[str, int]，返回每个 sku 在扣除 items 中数量后的库存（不真正修改 self._stock）。\n2. 在 src/service.py 中新增函数 preview_order(repo: StockRepo, items: list[OrderItem]) -> dict，返回 {\"total_items\": 所有 item quantity 之和, \"stock_after\": repo.preview_stock_changes(items)}。\n3. 在 tests/test_repository.py 中新增 StockRepo.preview_stock_changes 的测试（新建该文件）。\n4. 在 tests/test_service.py 中补充 preview_order 的测试。\n约束：不要修改 src/contracts.py；不要修改已有的 create_order 行为；preview_order 不能实际扣减库存。"
+      }
+    ]
+  },
+  {
+    "project_id": "project_ratelimit",
+    "enable_decomposer": true,
+    "rounds": [
+      {
+        "round": 1,
+        "requirement": "给 ratelimit 增加「剩余配额查询 + 批量检查」能力：\n1. 在 src/limiter.py 的 SlidingWindowLimiter 类中新增方法 peek(self, key: str, now: float) -> int，返回当前窗口内该 key 的剩余允许次数，不消耗配额、不写入 bucket。未知 key 返回 0。\n2. 在 src/limiter.py 中新增独立函数 check_many(limiter: SlidingWindowLimiter, keys: list[str], now: float) -> list[Decision]，按顺序对每个 key 调用 limiter.check 并返回结果列表。\n3. 在 tests/test_limiter.py 中补充 peek 与 check_many 的测试（包含未知 key 和混合允许/拒绝场景）。\n约束：不要修改 src/contracts.py；不要修改已有 SlidingWindowLimiter.check 的签名和行为。"
+      }
+    ]
+  }
+]

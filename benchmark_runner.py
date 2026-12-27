@@ -167,8 +167,9 @@ def _default_runner(spec: dict) -> tuple[str, dict]:
     executor_name = spec.get("executor_name")
     force_rerun = bool(spec.get("force_rerun", True))
 
+    enable_decomposer = spec.get("enable_decomposer", None)
     async_result = run_agent_task.apply(
-        args=(requirement, project_id, persist, executor_name, force_rerun)
+        args=(requirement, project_id, persist, executor_name, force_rerun, enable_decomposer)
     )
     task_id = getattr(async_result, "id", None) or str(uuid.uuid4())
     result = async_result.get()
@@ -262,6 +263,16 @@ def run_benchmark_suite(
             elif not eval_res["regression_passed"]:
                 error_type = error_type or "REGRESSION_FAILED"
 
+        _sub_dag = trace.get("subtask_dag") or {}
+        _sub_res = trace.get("subtask_results") or {}
+        subtasks_total = len(_sub_dag.get("subtasks") or [])
+        subtasks_succeeded = sum(1 for v in _sub_res.values() if v == "SUCCESS")
+        subtasks_failed = sum(1 for v in _sub_res.values() if v == "FAILED")
+        subtasks_skipped = sum(1 for v in _sub_res.values() if v == "SKIPPED")
+        subtask_mode = bool(trace.get("subtask_mode", False))
+        decomposition_fallback_reason = trace.get("decomposition_fallback_reason") or ""
+        _enable_decomposer = spec.get("enable_decomposer", None)
+
         rec = {
             "spec_id": spec_id,        # 🌟 补上
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -291,6 +302,14 @@ def run_benchmark_suite(
             "regression_passed": bool(eval_res["regression_passed"]),
             "eval_error": eval_res["error"],
             "eval_pytest_tail": eval_res["pytest_output_tail"][-500:],  # 🌟 新增
+            # 🌟 stage2: subtask 指标
+            "enable_decomposer": _enable_decomposer,
+            "subtask_mode": subtask_mode,
+            "subtasks_total": subtasks_total,
+            "subtasks_succeeded": subtasks_succeeded,
+            "subtasks_failed": subtasks_failed,
+            "subtasks_skipped": subtasks_skipped,
+            "decomposition_fallback_reason": decomposition_fallback_reason,
         }
         task_records.append(rec)
         task_details.append({
@@ -301,6 +320,12 @@ def run_benchmark_suite(
         })
 
     agg = aggregate_metrics(task_records)
+    subtask_mode_tasks = sum(1 for r in task_records if r.get("subtask_mode"))
+    subtask_fallback_tasks = sum(1 for r in task_records if r.get("decomposition_fallback_reason"))
+    subtasks_total_sum = sum(int(r.get("subtasks_total") or 0) for r in task_records)
+    subtasks_succeeded_sum = sum(int(r.get("subtasks_succeeded") or 0) for r in task_records)
+    subtasks_failed_sum = sum(int(r.get("subtasks_failed") or 0) for r in task_records)
+    subtasks_skipped_sum = sum(int(r.get("subtasks_skipped") or 0) for r in task_records)
     total = len(task_records)
     patch_applied_count = sum(1 for r in task_records if r["patch_applied"])
     regression_passed_count = sum(1 for r in task_records if r["regression_passed"])
@@ -327,6 +352,12 @@ def run_benchmark_suite(
             "hallucination_tasks": agg["hallucination_tasks"],
             "circuit_breaker_tasks": circuit_breaker_count,
             "error_type_counts": agg["by_error_type"],
+            "subtask_mode_tasks": subtask_mode_tasks,
+            "subtask_fallback_tasks": subtask_fallback_tasks,
+            "subtasks_total": subtasks_total_sum,
+            "subtasks_succeeded": subtasks_succeeded_sum,
+            "subtasks_failed": subtasks_failed_sum,
+            "subtasks_skipped": subtasks_skipped_sum,
         },
         "aggregate": agg,
         "tasks": task_records,
@@ -361,6 +392,14 @@ def run_benchmark_suite(
         f.write(f"- latency: avg={s['avg_ms']:.0f}ms p95={s['p95_ms']}ms\n")
         f.write(f"- hallucination_tasks: {s['hallucination_tasks']}\n")
         f.write(f"- circuit_breaker_tasks: {s['circuit_breaker_tasks']}\n")
+        f.write(f"- subtask_mode_tasks: {s.get('subtask_mode_tasks', 0)}\n")
+        f.write(f"- subtask_fallback_tasks: {s.get('subtask_fallback_tasks', 0)}\n")
+        f.write(
+            f"- subtasks: total={s.get('subtasks_total', 0)} "
+            f"succeeded={s.get('subtasks_succeeded', 0)} "
+            f"failed={s.get('subtasks_failed', 0)} "
+            f"skipped={s.get('subtasks_skipped', 0)}\n"
+        )
         f.write("\n## Error types\n")
         for et, cnt in sorted(s["error_type_counts"].items()):
             f.write(f"- {et}: {cnt}\n")

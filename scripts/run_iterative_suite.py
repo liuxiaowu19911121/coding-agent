@@ -121,12 +121,15 @@ def run_round(proj: dict, round_spec: dict, base_dir: str, traces_dir: str,
     _cleanup_idem_keys(redis_client)
 
     requirement = round_spec["requirement"]
+    enable_decomposer = round_spec.get("enable_decomposer")
+    if enable_decomposer is None:
+        enable_decomposer = proj.get("enable_decomposer")
     project_id = proj["project_id"]
 
     t0 = time.time()
     try:
         async_result = run_agent_task.apply(
-            args=(requirement, project_id, True, None, True)
+            args=(requirement, project_id, True, None, True, enable_decomposer)
         )
         task_id = getattr(async_result, "id", None) or f"iter_{uuid.uuid4().hex[:8]}"
         result = async_result.get()
@@ -169,6 +172,16 @@ def run_round(proj: dict, round_spec: dict, base_dir: str, traces_dir: str,
     error_log = (result.get("error") or extra.get("error") or "")
     err_counts = _extract_error_counts(error_log)
 
+    # 🌟 stage2: subtask 指标
+    _sub_dag = trace.get("subtask_dag") or {}
+    _sub_res = trace.get("subtask_results") or {}
+    subtasks_total = len(_sub_dag.get("subtasks") or [])
+    subtasks_succeeded = sum(1 for v in _sub_res.values() if v == "SUCCESS")
+    subtasks_failed = sum(1 for v in _sub_res.values() if v == "FAILED")
+    subtasks_skipped = sum(1 for v in _sub_res.values() if v == "SKIPPED")
+    subtask_mode = bool(trace.get("subtask_mode", False))
+    decomposition_fallback_reason = trace.get("decomposition_fallback_reason") or ""
+
     record = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "suite_id": proj.get("suite_id"),
@@ -205,6 +218,14 @@ def run_round(proj: dict, round_spec: dict, base_dir: str, traces_dir: str,
         "pytest_failures": err_counts["pytest_failures"],
         "error_log_preview": (error_log or "")[:600],
         "plan_length": int(trace.get("plan_length") or 0),
+        # 🌟 stage2: subtask 指标
+        "enable_decomposer": enable_decomposer,
+        "subtask_mode": subtask_mode,
+        "subtasks_total": subtasks_total,
+        "subtasks_succeeded": subtasks_succeeded,
+        "subtasks_failed": subtasks_failed,
+        "subtasks_skipped": subtasks_skipped,
+        "decomposition_fallback_reason": decomposition_fallback_reason,
     }
     return record, pytest_passed
 
@@ -212,6 +233,12 @@ def run_round(proj: dict, round_spec: dict, base_dir: str, traces_dir: str,
 # ----------------------------------------------------------- 汇总
 def _summarize(records: list[dict], proj_summaries: list[dict], run_id: str, out_dir: str):
     total = len(records)
+    subtask_mode_rounds = sum(1 for r in records if r.get("subtask_mode"))
+    subtask_fallback_rounds = sum(1 for r in records if r.get("decomposition_fallback_reason"))
+    subtasks_total_sum = sum(int(r.get("subtasks_total") or 0) for r in records)
+    subtasks_succeeded_sum = sum(int(r.get("subtasks_succeeded") or 0) for r in records)
+    subtasks_failed_sum = sum(int(r.get("subtasks_failed") or 0) for r in records)
+    subtasks_skipped_sum = sum(int(r.get("subtasks_skipped") or 0) for r in records)
     succeeded = sum(1 for r in records if r["status"] == "SUCCESS")
     pytest_passed_cnt = sum(1 for r in records if r["pytest_passed"])
     regressions = sum(1 for r in records if r["regression_introduced"])
@@ -251,6 +278,12 @@ def _summarize(records: list[dict], proj_summaries: list[dict], run_id: str, out
             "avg_attempts": avg_attempts,
             "avg_ms": avg_ms,
             "error_type_counts": error_type_counts,
+            "subtask_mode_rounds": subtask_mode_rounds,
+            "subtask_fallback_rounds": subtask_fallback_rounds,
+            "subtasks_total": subtasks_total_sum,
+            "subtasks_succeeded": subtasks_succeeded_sum,
+            "subtasks_failed": subtasks_failed_sum,
+            "subtasks_skipped": subtasks_skipped_sum,
         },
         "per_role_tokens": role_tokens,
         "projects": proj_summaries,
@@ -277,6 +310,14 @@ def _write_summary(summary: dict) -> None:
         f.write(f"- tokens: in={t['total_tokens_in']} out={t['total_tokens_out']}\n")
         f.write(f"- avg_attempts: {t['avg_attempts']:.2f}\n")
         f.write(f"- avg_ms: {t['avg_ms']:.0f}\n")
+        f.write(f"- subtask_mode_rounds: {t.get('subtask_mode_rounds', 0)}\n")
+        f.write(f"- subtask_fallback_rounds: {t.get('subtask_fallback_rounds', 0)}\n")
+        f.write(
+            f"- subtasks: total={t.get('subtasks_total', 0)} "
+            f"succeeded={t.get('subtasks_succeeded', 0)} "
+            f"failed={t.get('subtasks_failed', 0)} "
+            f"skipped={t.get('subtasks_skipped', 0)}\n"
+        )
         f.write("\n## Error types\n")
         for et, cnt in sorted(t["error_type_counts"].items()):
             f.write(f"- {et}: {cnt}\n")
