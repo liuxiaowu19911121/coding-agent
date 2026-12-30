@@ -76,3 +76,11 @@
  —— 暂不调整 15% 预留与 2~5 子任务上限；校验与预算切分已通过。后续降本应优先考虑裁剪子任务重复角色/共享上下文，而不是单纯改比例。
 - [ ] 是否需要 D4 的严格冲突检测放宽？（如误 fallback 率过高）
 —— 不需要。本次 3 条未因 target_files 冲突误 fallback，唯一 fallback 是正常的 no_split；保持严格检测 + fallback 单流程。
+
+## 5. 原始数据位置
+
+- A1: `~/.coding_agent_cache/benchmarks/bench_stage2_A1_20261230_2141_gf/report.json`
+- A2: `~/.coding_agent_cache/iterative_benchmarks/iter_stage2_A2_20261230_2203_ex/summary.json`
+- A3: `~/.coding_agent_cache/iterative_benchmarks/iter_stage2_A3_20261230_2226_ex/summary.json`
+- B3: `~/.coding_agent_cache/iterative_benchmarks/iter_stage2_B3_20261230_2230_ex/summary.json`
+- B2（可选）: `~/.coding_agent_cache/iterative_benchmarks/iter_<TAG_B2>_ex/summary.json`

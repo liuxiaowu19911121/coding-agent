@@ -47,17 +47,30 @@ def _st(sid, deps=None, tfs=None, desc=None, acc="ok"):
 
 
 class _FakeExecutor:
-    def __init__(self, fail_ids=None):
+    def __init__(self, fail_ids=None, tokens=(10, 20), duration_ms=100):
         self.fail_ids = set(fail_ids or [])
+        self.tokens = tokens
+        self.duration_ms = duration_ms
         self.calls: list[TaskContext] = []
 
     def run(self, ctx: TaskContext) -> ExecResult:
         self.calls.append(ctx)
         st_id = ctx.task_id.rsplit("::", 1)[-1] if "::" in ctx.task_id else ctx.task_id
         if st_id in self.fail_ids:
-            return ExecResult(status="FAILED", error=f"fake fail {st_id}",
-                              error_type="PIPELINE_FAILED")
-        return ExecResult(status="SUCCESS")
+            return ExecResult(
+                status="FAILED",
+                error=f"fake fail {st_id}",
+                error_type="PIPELINE_FAILED",
+                tokens_in=self.tokens[0],
+                tokens_out=self.tokens[1],
+                duration_ms=self.duration_ms,
+            )
+        return ExecResult(
+            status="SUCCESS",
+            tokens_in=self.tokens[0],
+            tokens_out=self.tokens[1],
+            duration_ms=self.duration_ms,
+        )
 
 
 class _ModifyingFakeExecutor(_FakeExecutor):
@@ -227,3 +240,42 @@ def test_agent_state_old_checkpoint_no_subtask_fields():
     assert s.subtask_task_ids == {}
     assert s.parent_acceptance == ""
     assert s.decomposition_fallback_reason == ""
+
+
+def test_run_dag_aggregates_subtask_tokens_to_parent_trace(tmp_path, monkeypatch):
+    monkeypatch.setattr("tools.repo_tools.HOST_WORKSPACES_ROOT", str(tmp_path))
+    state = _make_state(tmp_path)
+    dag = _dag([_st("st1"), _st("st2", deps=["st1"])])
+    ex = _FakeExecutor(tokens=(10, 20), duration_ms=123)
+    tr = Trace("t1")
+
+    ok, err = run_dag(state, dag, ex, tr, parent_budget={})
+    assert ok, err
+
+    # 父 trace total 汇总 2 个子任务
+    assert tr.total_prompt_tokens == 20
+    assert tr.total_completion_tokens == 40
+
+    # 审计 span 存在，attributes 正确，且 span.duration_ms 保持 0（不污染 total_ms）
+    names = [sp.name for sp in tr.spans]
+    assert "Subtask_st1" in names and "Subtask_st2" in names
+    sp1 = [sp for sp in tr.spans if sp.name == "Subtask_st1"][0]
+    assert sp1.attributes["subtask_id"] == "st1"
+    assert sp1.attributes["tokens_in"] == 10
+    assert sp1.attributes["tokens_out"] == 20
+    assert sp1.attributes["duration_ms"] == 123
+    assert sp1.duration_ms == 0
+    assert "tokens" not in sp1.attributes
+
+
+def test_run_dag_failed_subtask_still_aggregates_tokens(tmp_path, monkeypatch):
+    monkeypatch.setattr("tools.repo_tools.HOST_WORKSPACES_ROOT", str(tmp_path))
+    state = _make_state(tmp_path)
+    dag = _dag([_st("st1"), _st("st2", deps=["st1"])])
+    ex = _FakeExecutor(fail_ids={"st2"}, tokens=(5, 7))
+    tr = Trace("t1")
+
+    ok, err = run_dag(state, dag, ex, tr, parent_budget={})
+    assert not ok
+    assert tr.total_prompt_tokens == 10
+    assert tr.total_completion_tokens == 14

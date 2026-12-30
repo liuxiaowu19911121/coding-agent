@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 
 from executors.base import Budget, ExecResult, TaskContext
+from tracer import Span
 from tools.dag import split_budget, topo_sort
 from tools import repo_tools as _repo_tools
 
@@ -112,6 +113,22 @@ def run_dag(
 
         state.subtask_task_ids[st_id] = sub_task_id
         state.subtask_results[st_id] = sub_result.status
+
+        # 🌟 汇总子任务 token 到父 trace（不设 span.duration_ms / tokens 字符串，避免 total_ms 重复与 per_model 污染）
+        _tin = int(getattr(sub_result, "tokens_in", 0) or 0)
+        _tout = int(getattr(sub_result, "tokens_out", 0) or 0)
+        try:
+            trace.record_tokens(_tin, _tout)
+        except Exception:
+            pass
+        sp = Span(f"Subtask_{st_id}")
+        sp.set_attribute("subtask_id", st_id)
+        sp.set_attribute("child_task_id", sub_task_id)
+        sp.set_attribute("status", sub_result.status)
+        sp.set_attribute("tokens_in", _tin)
+        sp.set_attribute("tokens_out", _tout)
+        sp.set_attribute("duration_ms", int(getattr(sub_result, "duration_ms", 0) or 0))
+        trace.add_span(sp)
 
         if sub_result.status != "SUCCESS":
             err_preview = (sub_result.error or "")[:500]
