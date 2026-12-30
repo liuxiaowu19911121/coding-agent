@@ -1,0 +1,73 @@
+{
+  "run_id": "stage2_A3_20261230_2226_ex",
+  "generated_at": "2026-12-30T22:29:40",
+  "totals": {
+    "rounds_total": 3,
+    "rounds_success": 3,
+    "rounds_pytest_passed": 3,
+    "round_success_rate": 1.0,
+    "round_pytest_pass_rate": 1.0,
+    "regressions_introduced": 0,
+    "total_tokens_in": 30841,
+    "total_tokens_out": 24729,
+    "avg_attempts": 1.0,
+    "avg_ms": 52621.0,
+    "error_type_counts": {},
+    "subtask_mode_rounds": 0,
+    "subtask_fallback_rounds": 0,
+    "subtasks_total": 0,
+    "subtasks_succeeded": 0,
+    "subtasks_failed": 0,
+    "subtasks_skipped": 0
+  },
+  "per_role_tokens": {
+    "Analyzer": {
+      "in": 1789,
+      "out": 622
+    },
+    "Planner": {
+      "in": 3782,
+      "out": 3714
+    },
+    "Coder": {
+      "in": 5600,
+      "out": 5280
+    },
+    "Tester": {
+      "in": 7124,
+      "out": 10808
+    },
+    "Reviewer": {
+      "in": 12546,
+      "out": 4305
+    }
+  },
+  "projects": [
+    {
+      "project_id": "project_logstats",
+      "rounds_total": 1,
+      "rounds_run": 1,
+      "rounds_success": 1,
+      "avg_attempts": 1.0
+    },
+    {
+      "project_id": "project_ordersvc",
+      "rounds_total": 1,
+      "rounds_run": 1,
+      "rounds_success": 1,
+      "avg_attempts": 1.0
+    },
+    {
+      "project_id": "project_ratelimit",
+      "rounds_total": 1,
+      "rounds_run": 1,
+      "rounds_success": 1,
+      "avg_attempts": 1.0
+    }
+  ],
+  "outputs": {
+    "iterations_jsonl": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_stage2_A3_20261230_2226_ex/_iterations.jsonl",
+    "summary_json": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_stage2_A3_20261230_2226_ex/summary.json",
+    "summary_md": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_stage2_A3_20261230_2226_ex/summary.md"
+  }
+}

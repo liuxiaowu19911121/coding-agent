@@ -1,0 +1,83 @@
+{
+  "run_id": "stage2_A2_20261230_2203_ex",
+  "generated_at": "2026-12-30T22:24:16",
+  "totals": {
+    "rounds_total": 15,
+    "rounds_success": 14,
+    "rounds_pytest_passed": 14,
+    "round_success_rate": 0.9333333333333333,
+    "round_pytest_pass_rate": 0.9333333333333333,
+    "regressions_introduced": 0,
+    "total_tokens_in": 192732,
+    "total_tokens_out": 204998,
+    "avg_attempts": 1.5333333333333334,
+    "avg_ms": 83386.0,
+    "error_type_counts": {
+      "LLM_HALLUCINATION": 1
+    },
+    "subtask_mode_rounds": 0,
+    "subtask_fallback_rounds": 0,
+    "subtasks_total": 0,
+    "subtasks_succeeded": 0,
+    "subtasks_failed": 0,
+    "subtasks_skipped": 0
+  },
+  "per_role_tokens": {
+    "Analyzer": {
+      "in": 8727,
+      "out": 4402
+    },
+    "Planner": {
+      "in": 23044,
+      "out": 20933
+    },
+    "Coder": {
+      "in": 34383,
+      "out": 41970
+    },
+    "Tester": {
+      "in": 38083,
+      "out": 46985
+    },
+    "Reviewer": {
+      "in": 59282,
+      "out": 49169
+    },
+    "Fixer_Test": {
+      "in": 14446,
+      "out": 30355
+    },
+    "Fixer_Code": {
+      "in": 14767,
+      "out": 11184
+    }
+  },
+  "projects": [
+    {
+      "project_id": "project_logstats",
+      "rounds_total": 5,
+      "rounds_run": 5,
+      "rounds_success": 5,
+      "avg_attempts": 1.8
+    },
+    {
+      "project_id": "project_ordersvc",
+      "rounds_total": 5,
+      "rounds_run": 5,
+      "rounds_success": 5,
+      "avg_attempts": 1.0
+    },
+    {
+      "project_id": "project_ratelimit",
+      "rounds_total": 5,
+      "rounds_run": 5,
+      "rounds_success": 4,
+      "avg_attempts": 1.8
+    }
+  ],
+  "outputs": {
+    "iterations_jsonl": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_stage2_A2_20261230_2203_ex/_iterations.jsonl",
+    "summary_json": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_stage2_A2_20261230_2203_ex/summary.json",
+    "summary_md": "/home/ubuntu/.coding_agent_cache/iterative_benchmarks/iter_stage2_A2_20261230_2203_ex/summary.md"
+  }
+}
