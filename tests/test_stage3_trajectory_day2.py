@@ -85,11 +85,11 @@ def test_reviewer_prepends_trajectory(monkeypatch):
 def _mock_fixers(monkeypatch):
     captured = []
 
-    def fake_fix_code(state, trace, err, tree, sliced, trajectory_text=""):
+    def fake_fix_code(state, trace, err, tree, sliced, trajectory_text="", context_text=""):
         captured.append(("code", trajectory_text))
         return ""
 
-    def fake_fix_test(state, trace, err, tree, sliced, trajectory_text=""):
+    def fake_fix_test(state, trace, err, tree, sliced, trajectory_text="", context_text=""):
         captured.append(("test", trajectory_text))
         return ""
 

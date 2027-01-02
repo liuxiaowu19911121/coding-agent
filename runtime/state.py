@@ -54,6 +54,8 @@ class AgentState:
         # 🌟 stage3-3c day2
         self.recent_error_logs: list[str] = []
         self.subtask_summaries: dict[str, dict] = {}
+        # 🌟 stage3-3a day4
+        self.context_provider_stats: list[dict] = []
 
     def to_dict(self):
         d = {
@@ -95,6 +97,8 @@ class AgentState:
             # 🌟 stage3-3c day2
             "recent_error_logs": list(self.recent_error_logs),
             "subtask_summaries": dict(self.subtask_summaries),
+            # 🌟 stage3-3a day4
+            "context_provider_stats": list(self.context_provider_stats),
         }
         # 🌟 9c-2a: files 序列化分支（LazyFileStore → persist_dict；dict → 原样）
         if isinstance(self.files, LazyFileStore):
@@ -174,4 +178,6 @@ class AgentState:
         # 🌟 stage3-3c day2
         state.recent_error_logs = list(data.get("recent_error_logs") or [])
         state.subtask_summaries = dict(data.get("subtask_summaries") or {})
+        # 🌟 stage3-3a day4
+        state.context_provider_stats = list(data.get("context_provider_stats") or [])
         return state

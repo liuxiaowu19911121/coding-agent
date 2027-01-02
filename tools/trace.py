@@ -180,6 +180,8 @@ def _trace_to_dict(
         # 🌟 stage3-3c: 轨迹摘要审计
         "attempt_summaries": list(getattr(state, "attempt_summaries", []) or []),
         "attempt_summaries_count": len(getattr(state, "attempt_summaries", []) or []),
+        # 🌟 stage3-3a day4: context_provider 审计
+        "context_provider_stats": list(getattr(state, "context_provider_stats", []) or []),
         # 🌟 stage2: subtask 指标
         "subtask_mode": bool(getattr(state, "subtask_mode", False)),
         "subtask_dag": getattr(state, "subtask_dag", None),
@@ -246,6 +248,16 @@ def _export_trace(
             "changed_files_count": len(state.changed_files),
             # 🌟 stage3-3c
             "attempt_summaries_count": len(getattr(state, "attempt_summaries", []) or []),
+            # 🌟 stage3-3a day4
+            "context_provider_calls": len(getattr(state, "context_provider_stats", []) or []),
+            "context_provider_hits": sum(
+                sum((s.get("hits_by_provider") or {}).values())
+                for s in (getattr(state, "context_provider_stats", []) or [])
+            ),
+            "context_provider_tokens_estimated": sum(
+                int(s.get("tokens_estimated") or 0)
+                for s in (getattr(state, "context_provider_stats", []) or [])
+            ),
             # 🌟 stage2: subtask 摘要
             "subtask_mode": bool(getattr(state, "subtask_mode", False)),
             "subtasks_total": len((getattr(state, "subtask_dag", None) or {}).get("subtasks") or []),

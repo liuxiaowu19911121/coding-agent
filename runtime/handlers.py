@@ -47,6 +47,8 @@ from runtime.trajectory_compressor import (
     summarize_attempt,
 )
 
+from context_providers.registry import is_context_providers_enabled, get_top_k
+
 
 def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
     print("🔧 尝试为无测试 base 生成基线测试...")
@@ -158,7 +160,10 @@ def handle_planning(state: AgentState, trace: Trace):
 
 
 def _handle_planning_greenfield(state: AgentState, trace: Trace):
-    state.plan = plan_greenfield(state, trace)
+    context_text, _ = _retrieve_context_for_llm(
+        state, error_log="", phase="planning_greenfield"
+    )
+    state.plan = plan_greenfield(state, trace, context_text=context_text)
 
     coder_files, reqs, _kind = code_greenfield(state, trace)
     if reqs is not None:
@@ -179,7 +184,10 @@ def _handle_planning_greenfield(state: AgentState, trace: Trace):
 
 
 def _handle_planning_existing(state: AgentState, trace: Trace):
-    state.plan = plan_existing(state, trace)
+    context_text, _ = _retrieve_context_for_llm(
+        state, error_log="", phase="planning_existing"
+    )
+    state.plan = plan_existing(state, trace, context_text=context_text)
     print(f"规划完成（长度 {len(state.plan)} 字符）")
 
     coder_files, reqs, kind = code_existing(state, trace)
@@ -625,6 +633,12 @@ def handle_fixing(state: AgentState, trace: Trace):
 
     print(f"\n提取到的报错日志如下:\n{'='*30}\n{compressed_error}\n{'='*30}")
 
+    _context_text, _ = _retrieve_context_for_llm(
+        state,
+        error_log=compressed_error,
+        phase=f"fixing_attempt_{state.attempt}",
+    )
+
     call_chains = extract_multi_file_call_chains(compressed_error)
     sliced_files = compress_multi_files(
         state.files, call_chains, compressed_error,
@@ -707,6 +721,7 @@ def handle_fixing(state: AgentState, trace: Trace):
         fixed_code_out = fix_code(
             state, trace, compressed_error, file_tree_str, sliced_files_str,
             trajectory_text=_traj_text,
+            context_text=_context_text,
         )
 
         # 🌟 Step 6b: last_fixer_output_hash 熔断（只在真正调了 Fixer_Code 时检查）
@@ -805,6 +820,7 @@ def handle_fixing(state: AgentState, trace: Trace):
     fixed_test_out = fix_test(
         state, trace, compressed_error, file_tree_str, sliced_files_str,
         trajectory_text=_traj_text,
+        context_text=_context_text,
     )
     fixed_test_files = parse_multi_files(fixed_test_out)
 
@@ -823,6 +839,52 @@ def handle_fixing(state: AgentState, trace: Trace):
         state.phase = "FAILED"
     else:
         state.phase = "EVALUATING"
+
+
+def _retrieve_context_for_llm(state, error_log: str = "", phase: str = "") -> tuple[str, dict]:
+    """按需检索 ContextProvider（开关关闭时返回 ("", {})）。"""
+    if not is_context_providers_enabled():
+        return "", {}
+
+    try:
+        from context_providers import (
+            SearchQuery,
+            format_context_items,
+            get_registry,
+        )
+        from tools.error_signature import _extract_error_signatures, _sig_to_str
+
+        sigs: list[str] = []
+        if error_log:
+            raw_sigs = _extract_error_signatures(error_log)
+            sigs = [_sig_to_str(s) for s in raw_sigs][:8]
+
+        project_id = None
+        if state.workspace_dir and "/" in state.workspace_dir:
+            project_id = state.workspace_dir.split("/", 1)[0] or None
+
+        query = SearchQuery(
+            text=state.requirement or "",
+            error_signatures=sigs,
+            file_paths=list(state.target_files or []) + sorted(state.changed_files or []),
+            project_id=project_id,
+            mode=state.mode,
+            top_k=get_top_k(),
+        )
+
+        reg = get_registry()
+        items, stats = reg.search_all(query)
+        text = format_context_items(items, max_chars=3000)
+
+        stats = dict(stats or {})
+        stats["phase"] = phase
+        stats["query_signatures_count"] = len(sigs)
+        stats["items_text_chars"] = len(text)
+        state.context_provider_stats.append(stats)
+        return text, stats
+    except Exception as e:
+        print(f"⚠️ ContextProvider 检索失败（忽略，不影响主流程）: {e}")
+        return "", {}
 
 
 def _collect_baseline(state, trace):

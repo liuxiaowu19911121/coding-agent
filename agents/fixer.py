@@ -11,6 +11,7 @@ def fix_code(
     file_tree_str: str,
     sliced_files_str: str,
     trajectory_text: str = "",
+    context_text: str = "",
 ) -> str:
     fix_code_prompt = (
         f"报错信息：\n{compressed_error}\n\n"
@@ -26,6 +27,11 @@ def fix_code(
             f"【历史修复轨迹摘要（仅供参考，当前报错以下方为准）】\n{trajectory_text}\n\n"
             + fix_code_prompt
         )
+    if context_text:
+        fix_code_prompt = (
+            f"【参考上下文（历史经验与规范，仅供修复参考）】\n{context_text}\n\n"
+            + fix_code_prompt
+        )
     return call_llm(
         prompts.FIXER_CODER_PROMPT, fix_code_prompt, trace,
         f"Fixer_Code_Try{state.attempt}",
@@ -39,6 +45,7 @@ def fix_test(
     file_tree_str: str,
     sliced_files_str: str,
     trajectory_text: str = "",
+    context_text: str = "",
 ) -> str:
     fix_test_prompt = (
         f"报错信息：\n{compressed_error}\n\n"
@@ -49,6 +56,11 @@ def fix_test(
     if trajectory_text:
         fix_test_prompt = (
             f"【历史修复轨迹摘要（仅供参考，当前报错以下方为准）】\n{trajectory_text}\n\n"
+            + fix_test_prompt
+        )
+    if context_text:
+        fix_test_prompt = (
+            f"【参考上下文（历史经验与规范，仅供修复参考）】\n{context_text}\n\n"
             + fix_test_prompt
         )
     return call_llm(
