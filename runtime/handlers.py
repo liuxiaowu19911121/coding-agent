@@ -41,6 +41,12 @@ from agents.baseline_tester import generate_baseline_files
 from agents.decomposer import decompose
 from runtime.subtask_runner import run_dag
 
+from runtime.trajectory_compressor import (
+    compress_trajectory,
+    is_trajectory_compression_enabled,
+    summarize_attempt,
+)
+
 
 def _generate_baseline_tests(state: AgentState, trace: Trace) -> bool:
     print("🔧 尝试为无测试 base 生成基线测试...")
@@ -388,6 +394,8 @@ def handle_evaluating(state: AgentState, trace: Trace):
         trace.add_span(s_eval)
 
     if success:
+        if state.attempt_summaries:
+            state.attempt_summaries[-1]["last_eval_success"] = True
         state.phase = "REVIEWING"
         return
 
@@ -454,6 +462,8 @@ def handle_evaluating(state: AgentState, trace: Trace):
     else:
         state.same_error_count = 0
 
+    if state.attempt_summaries:
+        state.attempt_summaries[-1]["last_eval_success"] = False
     state.last_error_hash = current_error_hash
     state.phase = "FIXING"
 
@@ -462,10 +472,19 @@ def handle_evaluating(state: AgentState, trace: Trace):
 def handle_reviewing(state: AgentState, trace: Trace):
     print("✅ 测试通过！正在唤醒 Reviewer Agent 进行深度代码审查...")
 
+    _traj_text = ""
+    if is_trajectory_compression_enabled():
+        _traj_text = compress_trajectory(
+            state.requirement,
+            state.attempt_summaries,
+            recent_error_logs=state.recent_error_logs,
+            recent_n=2,
+        )
+
     if state.mode == "existing":
-        reviewer_out = review_existing(state, trace)
+        reviewer_out = review_existing(state, trace, trajectory_text=_traj_text)
     else:
-        reviewer_out = review_greenfield(state, trace)
+        reviewer_out = review_greenfield(state, trace, trajectory_text=_traj_text)
 
     # 后续 FAIL/PASS 判定逻辑保持原样
     if "---REVIEW_FAIL---" in reviewer_out:
@@ -486,6 +505,41 @@ def handle_reviewing(state: AgentState, trace: Trace):
 # ================= FIXING =================
 def handle_fixing(state: AgentState, trace: Trace):
     print("正在准备修复上下文...")
+
+    # 🌟 stage3-3c: 记录本轮触发修复的 attempt 摘要 + 最近原始错误
+    _fix_start_tin = int(getattr(trace, "total_prompt_tokens", 0) or 0)
+    _fix_start_tout = int(getattr(trace, "total_completion_tokens", 0) or 0)
+    _cur_error_log = state.error_log or ""
+    _cur_summary = summarize_attempt(
+        attempt=state.attempt,
+        error_log=_cur_error_log,
+        changed_files=list(state.changed_files),
+        result="FAILED",
+        same_error=(getattr(state, "same_error_count", 0) > 0),
+        tokens_in=0,
+        tokens_out=0,
+    )
+    state.attempt_summaries.append(_cur_summary)
+    state.recent_error_logs.append(_cur_error_log[:1500])
+    if len(state.recent_error_logs) > 3:
+        state.recent_error_logs = state.recent_error_logs[-3:]
+
+    _traj_enabled = is_trajectory_compression_enabled()
+    _traj_text = ""
+    if _traj_enabled:
+        _traj_text = compress_trajectory(
+            state.requirement,
+            state.attempt_summaries[:-1],
+            recent_error_logs=state.recent_error_logs[:-1],
+            recent_n=2,
+        )
+
+    _fixer_files: set[str] = set()
+
+    def _update_summary():
+        _cur_summary["fixer_files"] = sorted(_fixer_files)
+        _cur_summary["tokens_in"] = int(getattr(trace, "total_prompt_tokens", 0) or 0) - _fix_start_tin
+        _cur_summary["tokens_out"] = int(getattr(trace, "total_completion_tokens", 0) or 0) - _fix_start_tout
 
     compressed_error = state.error_log
     if "has no attribute" in compressed_error:
@@ -650,12 +704,16 @@ def handle_fixing(state: AgentState, trace: Trace):
             f"5. 【严禁改名】：不要给已有函数/类加前导下划线。"
             f"6. 【严禁凭空新增】：error_log 未提到的符号不能瞎加。"
         )
-        fixed_code_out = fix_code(state, trace, compressed_error, file_tree_str, sliced_files_str)
+        fixed_code_out = fix_code(
+            state, trace, compressed_error, file_tree_str, sliced_files_str,
+            trajectory_text=_traj_text,
+        )
 
         # 🌟 Step 6b: last_fixer_output_hash 熔断（只在真正调了 Fixer_Code 时检查）
         _fixer_hash = hashlib.md5(fixed_code_out.encode('utf-8')).hexdigest()
         if _fixer_hash == state.last_fixer_output_hash:
             print("🚨 Fixer 输出与上次完全相同（零进展），熔断")
+            _update_summary()
             state.phase = "FAILED"
             return
         state.last_fixer_output_hash = _fixer_hash
@@ -683,6 +741,7 @@ def handle_fixing(state: AgentState, trace: Trace):
                 state.fixer_hallucination_count += 1
                 if state.fixer_hallucination_count >= 2:
                     print("🚨 连续 2 次 Fixer 输出含幻觉信号，熔断")
+                    _update_summary()
                     state.phase = "FAILED"
                     return
             else:
@@ -733,6 +792,7 @@ def handle_fixing(state: AgentState, trace: Trace):
             if coder_patch:
                 _stitch_and_apply(state, coder_patch)
                 state.changed_files.update(coder_patch.keys())
+                _fixer_files.update(coder_patch.keys())
                 print(f"已缝合 {len(coder_patch)} 个主代码修复")
 
     # ================= Fixer_Test（无论是否跳过 Fixer_Code 都要跑）=================
@@ -742,7 +802,10 @@ def handle_fixing(state: AgentState, trace: Trace):
         f"当前需要修复的相关代码（已按拓扑顺序严格排序）：\n{sliced_files_str}\n"
         f"【Infra 修复死命令】请仔细核对已修正的底层契约和实现，同步修改测试用例。"
     )
-    fixed_test_out = fix_test(state, trace, compressed_error, file_tree_str, sliced_files_str)
+    fixed_test_out = fix_test(
+        state, trace, compressed_error, file_tree_str, sliced_files_str,
+        trajectory_text=_traj_text,
+    )
     fixed_test_files = parse_multi_files(fixed_test_out)
 
     if fixed_test_files:
@@ -750,8 +813,10 @@ def handle_fixing(state: AgentState, trace: Trace):
         if tester_patch:
             _stitch_and_apply(state, tester_patch)
             state.changed_files.update(tester_patch.keys())
+            _fixer_files.update(tester_patch.keys())
             print(f"已缝合 {len(tester_patch)} 个测试修复")
 
+    _update_summary()
     state.attempt += 1
     if state.attempt > state.max_attempts:
         print("达到最大重试次数，任务失败。")

@@ -51,6 +51,9 @@ class AgentState:
         self.decomposition_fallback_reason: str = ""
         # 🌟 stage3-3c: 轨迹层 attempt 结构化摘要（每轮 Fixer 后写入）
         self.attempt_summaries: list[dict] = []
+        # 🌟 stage3-3c day2
+        self.recent_error_logs: list[str] = []
+        self.subtask_summaries: dict[str, dict] = {}
 
     def to_dict(self):
         d = {
@@ -89,6 +92,9 @@ class AgentState:
             "decomposition_fallback_reason": self.decomposition_fallback_reason,
             # 🌟 stage3-3c
             "attempt_summaries": list(self.attempt_summaries),
+            # 🌟 stage3-3c day2
+            "recent_error_logs": list(self.recent_error_logs),
+            "subtask_summaries": dict(self.subtask_summaries),
         }
         # 🌟 9c-2a: files 序列化分支（LazyFileStore → persist_dict；dict → 原样）
         if isinstance(self.files, LazyFileStore):
@@ -165,4 +171,7 @@ class AgentState:
         state.decomposition_fallback_reason = data.get("decomposition_fallback_reason", "")
         # 🌟 stage3-3c
         state.attempt_summaries = list(data.get("attempt_summaries") or [])
+        # 🌟 stage3-3c day2
+        state.recent_error_logs = list(data.get("recent_error_logs") or [])
+        state.subtask_summaries = dict(data.get("subtask_summaries") or {})
         return state

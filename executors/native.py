@@ -262,6 +262,10 @@ class NativePipelineExecutor:
                     "subtask_results": dict(state.subtask_results),
                     "subtask_task_ids": dict(state.subtask_task_ids),
                 }
+                if getattr(state, "attempt_summaries", None):
+                    meta["attempt_summaries_count"] = len(state.attempt_summaries)
+                    meta["attempt_summaries_tail"] = state.attempt_summaries[-3:]
+
                 _export_trace(trace, state, "SUCCESS", task_id, extra={
                     "committed": True,
                     "commit_error": "",
@@ -346,6 +350,11 @@ class NativePipelineExecutor:
                 "subtask_mode": state.subtask_mode,
                 "subtask_results": dict(state.subtask_results),
             })
+            _meta = {}
+            if getattr(state, "attempt_summaries", None):
+                _meta["attempt_summaries_count"] = len(state.attempt_summaries)
+                _meta["attempt_summaries_tail"] = state.attempt_summaries[-3:]
+                
             # 🌟 9c-1: 熔断不清理 session、不提交 persist，checkpoint 保留供排查
             return ExecResult(
                 status="FAILED",
@@ -354,6 +363,7 @@ class NativePipelineExecutor:
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 duration_ms=duration_ms,
+                metadata=_meta,
             )
 
     # ------------------------------------------------------- _classify_error

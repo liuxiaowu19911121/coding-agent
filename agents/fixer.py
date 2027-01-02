@@ -10,6 +10,7 @@ def fix_code(
     compressed_error: str,
     file_tree_str: str,
     sliced_files_str: str,
+    trajectory_text: str = "",
 ) -> str:
     fix_code_prompt = (
         f"报错信息：\n{compressed_error}\n\n"
@@ -20,6 +21,11 @@ def fix_code(
         f"5. 【严禁改名】：不要给已有函数/类加前导下划线。"
         f"6. 【严禁凭空新增】：error_log 未提到的符号不能瞎加。"
     )
+    if trajectory_text:
+        fix_code_prompt = (
+            f"【历史修复轨迹摘要（仅供参考，当前报错以下方为准）】\n{trajectory_text}\n\n"
+            + fix_code_prompt
+        )
     return call_llm(
         prompts.FIXER_CODER_PROMPT, fix_code_prompt, trace,
         f"Fixer_Code_Try{state.attempt}",
@@ -32,6 +38,7 @@ def fix_test(
     compressed_error: str,
     file_tree_str: str,
     sliced_files_str: str,
+    trajectory_text: str = "",
 ) -> str:
     fix_test_prompt = (
         f"报错信息：\n{compressed_error}\n\n"
@@ -39,6 +46,11 @@ def fix_test(
         f"当前需要修复的相关代码（已按拓扑顺序严格排序）：\n{sliced_files_str}\n"
         f"【Infra 修复死命令】请仔细核对已修正的底层契约和实现，同步修改测试用例。"
     )
+    if trajectory_text:
+        fix_test_prompt = (
+            f"【历史修复轨迹摘要（仅供参考，当前报错以下方为准）】\n{trajectory_text}\n\n"
+            + fix_test_prompt
+        )
     return call_llm(
         prompts.FIXER_TESTER_PROMPT, fix_test_prompt, trace,
         f"Fixer_Test_Try{state.attempt}",

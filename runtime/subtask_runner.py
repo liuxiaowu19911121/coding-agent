@@ -105,6 +105,12 @@ def run_dag(
             sub_result: ExecResult = executor.run(sub_ctx)
         except Exception as e:
             state.subtask_results[st_id] = "FAILED"
+            state.subtask_summaries[st_id] = {
+                "status": "FAILED",
+                "attempt_summaries_count": 0,
+                "attempt_summaries_tail": [],
+                "error": str(e)[:200],
+            }
             state.subtask_task_ids[st_id] = sub_task_id
             err = f"subtask {st_id} raised: {e}"
             print(f"❌ {err}")
@@ -113,6 +119,12 @@ def run_dag(
 
         state.subtask_task_ids[st_id] = sub_task_id
         state.subtask_results[st_id] = sub_result.status
+        _sub_meta = getattr(sub_result, "metadata", {}) or {}
+        state.subtask_summaries[st_id] = {
+            "status": sub_result.status,
+            "attempt_summaries_count": int(_sub_meta.get("attempt_summaries_count", 0) or 0),
+            "attempt_summaries_tail": list(_sub_meta.get("attempt_summaries_tail") or []),
+        }
 
         # 🌟 汇总子任务 token 到父 trace（不设 span.duration_ms / tokens 字符串，避免 total_ms 重复与 per_model 污染）
         _tin = int(getattr(sub_result, "tokens_in", 0) or 0)
