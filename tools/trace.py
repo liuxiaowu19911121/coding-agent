@@ -177,6 +177,9 @@ def _trace_to_dict(
         # 🌟 9c-4-fix: 补全可观测字段（之前 run_iterative_suite 读不到导致误报 0）
         "same_error_count": state.same_error_count,
         "plan_length": len(state.plan or ""),
+        # 🌟 stage3-3c: 轨迹摘要审计
+        "attempt_summaries": list(getattr(state, "attempt_summaries", []) or []),
+        "attempt_summaries_count": len(getattr(state, "attempt_summaries", []) or []),
         # 🌟 stage2: subtask 指标
         "subtask_mode": bool(getattr(state, "subtask_mode", False)),
         "subtask_dag": getattr(state, "subtask_dag", None),
@@ -241,6 +244,8 @@ def _export_trace(
             "same_error_count": state.same_error_count,
             "baseline_tests_generated": state.baseline_tests_generated,
             "changed_files_count": len(state.changed_files),
+            # 🌟 stage3-3c
+            "attempt_summaries_count": len(getattr(state, "attempt_summaries", []) or []),
             # 🌟 stage2: subtask 摘要
             "subtask_mode": bool(getattr(state, "subtask_mode", False)),
             "subtasks_total": len((getattr(state, "subtask_dag", None) or {}).get("subtasks") or []),
